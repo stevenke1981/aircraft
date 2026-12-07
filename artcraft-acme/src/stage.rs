@@ -1,25 +1,31 @@
 //! The Stage editing session and its native viewport.
 
+mod assets;
 mod gpu;
+mod project_io;
 mod view;
 mod worker;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use acme_core::{ImageKey, Logical, Point, Rect, Rgba8Image};
 use acme_theme::ThemeColor;
+use artcraft_stage::asset::DecodedAsset;
 use artcraft_stage::viewport::{
-  Axis, Gizmo, GizmoDrag, OrbitCamera, Pose, Projection, Space, ViewportRect, pick_node, primitive_half_extent,
+  Axis, Gizmo, GizmoDrag, OrbitCamera, Pose, Projection, Ray, Space, ViewportRect, primitive_half_extent,
   transform_along_axis, world_pose,
 };
 use artcraft_stage::{
-  MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument, StageError, StageNode, StageTool,
-  Transform,
+  AssetReference, MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument, StageError,
+  StageNode, StageTool, Transform, project,
 };
 use glam::{Vec2, Vec3};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use self::gpu::{OverlayVertex, RenderInput, RenderObject, ViewportPalette};
+use self::assets::{Assets, Status as AssetStatus};
+use self::gpu::{AssetRenderIssue, OverlayVertex, RenderAsset, RenderInput, RenderObject, ViewportPalette};
+use self::project_io::{Completed as ProjectCompleted, ProjectJob, Task as ProjectTask};
 use self::worker::{Job, Stamp, Worker};
 use crate::theme as t;
 use crate::ui::Node;
@@ -31,6 +37,15 @@ const IMAGE_KEY: ImageKey = ImageKey::new(0x0800_0000_0000_0000);
 
 pub(crate) struct Stage {
   editor: SceneEditor,
+  assets: Assets,
+  asset_directory: PathBuf,
+  maybe_project_path: Option<PathBuf>,
+  maybe_project_job: Option<ProjectJob>,
+  maybe_project_error: Option<String>,
+  maybe_open_started: Option<Instant>,
+  frame_project_after_load: bool,
+  gpu_asset_issues: Vec<AssetRenderIssue>,
+  gpu_asset_issue_count: usize,
   camera: OrbitCamera,
   space: Space,
   snap: bool,
@@ -50,6 +65,10 @@ pub(crate) struct Stage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StageAction {
   Viewport,
+  ImportGlb,
+  OpenProject,
+  SaveProject,
+  RetryAsset(String),
   Add(PrimitiveKind),
   Select(String),
   Tool(StageTool),
@@ -64,6 +83,13 @@ pub(crate) enum StageAction {
   OutlinerPage(i8),
   Edit(Field),
   RetryViewport,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StageDialog {
+  Import,
+  OpenProject,
+  SaveProject,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +136,15 @@ impl Stage {
     editor.set_viewport_camera(camera.session_camera())?;
     Ok(Self {
       editor,
+      assets: Assets::new(),
+      asset_directory: PathBuf::from("."),
+      maybe_project_path: None,
+      maybe_project_job: None,
+      maybe_project_error: None,
+      maybe_open_started: None,
+      frame_project_after_load: false,
+      gpu_asset_issues: Vec::new(),
+      gpu_asset_issue_count: 0,
       camera,
       space: Space::World,
       snap: true,
@@ -136,13 +171,15 @@ impl Stage {
       .iter()
       .map(|node| {
         let selected = selected == Some(node.id.as_str());
+        let status = self.asset_status(node);
         view::ObjectRow {
           id: &node.id,
           name: &node.name,
           kind: node_kind(node),
           visible: node.visible,
           locked: node.locked,
-          supported: shape(node).is_some(),
+          supported: shape(node).is_some() || matches!(status, Some(view::ModelStatus::Ready)),
+          maybe_model: status,
           selected,
         }
       })
@@ -175,6 +212,9 @@ impl Stage {
         can_edit: self.selected_pose().is_some_and(|(_, pose)| pose.can_transform()),
         fields,
         notice: self.maybe_notice.as_deref(),
+        maybe_project_name: self.project_name(),
+        project_busy: self.project_busy(),
+        asset_capacity: self.gpu_asset_issue_count,
       },
       width,
       height,
@@ -194,9 +234,32 @@ impl Stage {
       }
       self.maybe_rect = next;
     }
+    if self.frame_project_after_load
+      && !self.assets.has_loading_models()
+      && let Some(rect) = self.maybe_rect
+    {
+      self.frame_project_after_load = false;
+      self.frame_scene(rect);
+    }
   }
 
   pub fn poll(&mut self) {
+    self.poll_project();
+    if self.assets.poll(self.editor.session().maybe_selected_node.as_deref()) {
+      if self
+        .maybe_notice
+        .as_deref()
+        .is_some_and(|notice| notice.starts_with("Loading "))
+        && let Some(node) = self.selected_node()
+      {
+        self.maybe_notice = match self.assets.status(&node.id) {
+          Some(AssetStatus::Ready) => Some(format!("{} loaded.", node.name)),
+          Some(AssetStatus::Failed(_)) => Some(format!("{} could not load. See the Outliner.", node.name)),
+          _ => self.maybe_notice.take(),
+        };
+      }
+      self.invalidate();
+    }
     let Some(worker) = &self.maybe_worker else { return };
     let result = match worker.try_receive() {
       Ok(Some(result)) => result,
@@ -215,6 +278,11 @@ impl Stage {
       },
     };
     let stamp = result.stamp;
+    if stamp.scene != self.assets.scene() {
+      return;
+    }
+    self.gpu_asset_issues = pixels.asset_issues;
+    self.gpu_asset_issue_count = pixels.asset_issue_count;
     let wrapped = Instant::now();
     match Rgba8Image::new(IMAGE_KEY, stamp.revision, pixels.width, pixels.height, pixels.bytes) {
       Ok(image) => {
@@ -235,23 +303,48 @@ impl Stage {
   }
 
   pub fn deadline(&self, now: Instant) -> Option<Instant> {
-    self.maybe_busy.is_some().then_some(now + RENDER_POLL)
+    (self.maybe_busy.is_some() || self.project_busy() || self.assets.needs_poll()).then_some(now + RENDER_POLL)
   }
 
   pub fn screenshot_ready(&self) -> Result<bool, &str> {
-    if let Some(error) = self.maybe_render_error.as_deref() {
+    if let Some(error) = self
+      .maybe_render_error
+      .as_deref()
+      .or(self.maybe_project_error.as_deref())
+    {
       return Err(error);
     }
     Ok(
-      self
-        .maybe_image
-        .as_ref()
-        .is_some_and(|(stamp, _)| stamp.revision == self.revision),
+      !self.project_busy()
+        && !self.assets.has_loading_models()
+        && self
+          .maybe_image
+          .as_ref()
+          .is_some_and(|(stamp, _)| stamp.revision == self.revision),
     )
   }
 
+  pub fn frame_presented(&mut self) {
+    if self.maybe_open_started.is_some()
+      && self.screenshot_ready().unwrap_or(false)
+      && let Some(started) = self.maybe_open_started.take()
+    {
+      log::info!(
+        "Stage project first complete presentation load_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1000.0
+      );
+    }
+  }
+
   pub fn activate(&mut self, action: StageAction) {
-    if matches!(action, StageAction::Viewport | StageAction::Edit(_)) {
+    if matches!(
+      action,
+      StageAction::Viewport
+        | StageAction::Edit(_)
+        | StageAction::ImportGlb
+        | StageAction::OpenProject
+        | StageAction::SaveProject
+    ) {
       return;
     }
     self.cancel_gesture();
@@ -274,6 +367,108 @@ impl Stage {
     let id = nodes[next].id.clone();
     self.activate(StageAction::Select(id.clone()));
     Some(id)
+  }
+
+  pub fn project_busy(&self) -> bool {
+    self.maybe_project_job.is_some()
+  }
+
+  pub fn scene_generation(&self) -> u64 {
+    self.assets.scene()
+  }
+
+  pub fn project_name(&self) -> Option<&str> {
+    self.maybe_project_path.as_ref()?.file_name()?.to_str()
+  }
+
+  pub fn open_project(&mut self, path: PathBuf) {
+    match std::path::absolute(path) {
+      Ok(path) => self.start_project(ProjectTask::Open(path), "Opening Stage project…"),
+      Err(error) => self.project_error(format!("Could not resolve the Stage project path. {error}")),
+    }
+  }
+
+  pub fn save_project(&mut self, path: PathBuf) {
+    let snapshot = Box::new(self.editor.document().clone());
+    self.start_project(
+      ProjectTask::Save {
+        path,
+        source: self.asset_directory.clone(),
+        snapshot,
+      },
+      "Saving Stage project…",
+    );
+  }
+
+  pub fn import_glb(&mut self, path: PathBuf, maybe_drop: Option<Point<Logical>>) -> bool {
+    let position = if let Some(drop) = maybe_drop {
+      let Some(rect) = self.maybe_rect.filter(|rect| rect.contains(to_vec(drop))) else {
+        return false;
+      };
+      let Some(projection) = self.displayed_projection(rect) else {
+        self.maybe_notice = Some("Wait for the viewport to finish drawing before dropping the file.".into());
+        return true;
+      };
+      let Some(ray) = projection.ray(to_vec(drop)) else {
+        return false;
+      };
+      let Some(distance) = self
+        .scene_hit(ray, true)
+        .map(|(_, distance)| distance)
+        .or_else(|| ray.ground_distance())
+      else {
+        self.maybe_notice = Some("Aim at the ground or a visible surface to place a model.".into());
+        return true;
+      };
+      ray.point(distance)
+    } else {
+      Vec3::ZERO
+    };
+    self.cancel_gesture();
+    self.frame_project_after_load = false;
+    if self.editor.document().nodes().len() >= project::MAX_PROJECT_NODES {
+      self.maybe_notice = Some(format!("This Stage can hold {} objects.", project::MAX_PROJECT_NODES));
+      return true;
+    }
+    let absolute = match std::path::absolute(&path) {
+      Ok(path) => path,
+      Err(error) => {
+        self.maybe_notice = Some(format!("Could not resolve the model path. {error}"));
+        return true;
+      },
+    };
+    let Some(reference) = absolute.to_str() else {
+      self.maybe_notice = Some("The model path could not be stored as text.".into());
+      return true;
+    };
+    let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("GLB model");
+    let (id, _) = self.next_object_id("asset");
+    let mut node = StageNode::new(
+      &id,
+      name,
+      NodeKind::Asset {
+        reference: AssetReference::LocalPath(reference.into()),
+      },
+    );
+    node.transform.position = position.to_array().map(f64::from);
+    match self
+      .editor
+      .execute(SceneCommand::AddNode(node))
+      .and_then(|_| self.select(Some(id)))
+    {
+      Ok(()) => {
+        self.assets.sync(self.editor.document(), &self.asset_directory);
+        self.maybe_notice = Some(
+          if self.selected_node().is_some_and(|node| self.assets.model(&node.id).is_some()) {
+            format!("{name} added.")
+          } else {
+            format!("Loading {name}…")
+          },
+        );
+      },
+      Err(error) => self.maybe_notice = Some(error.to_string()),
+    }
+    true
   }
 
   pub fn field_value(&self, field: Field) -> Option<String> {
@@ -340,6 +535,7 @@ impl Stage {
         self.begin_selection(projection, point);
       }
     } else {
+      self.frame_project_after_load = false;
       self.maybe_gesture = Some(Gesture::Camera { button, last: point });
     }
     true
@@ -452,7 +648,26 @@ impl Stage {
   }
 
   fn apply_action(&mut self, action: StageAction) -> Result<(), StageError> {
+    let changes_membership = matches!(
+      &action,
+      StageAction::Add(_) | StageAction::Delete | StageAction::Undo | StageAction::Redo
+    );
     match action {
+      StageAction::RetryAsset(id) => {
+        let retried = self.assets.retry(&id);
+        if retried || self.assets.model(&id).is_some() {
+          self.select(Some(id))?;
+          self.sync_outliner();
+          self.maybe_notice = Some(
+            if retried {
+              "Loading model…"
+            } else {
+              "Retrying model upload…"
+            }
+            .into(),
+          );
+        }
+      },
       StageAction::Add(shape) => self.add_primitive(shape)?,
       StageAction::Select(id) => self.select(Some(id))?,
       StageAction::Tool(tool) => self.editor.set_tool(tool),
@@ -511,24 +726,44 @@ impl Stage {
         return Ok(());
       },
       StageAction::RetryViewport => self.maybe_render_error = None,
-      StageAction::Viewport | StageAction::Edit(_) => return Ok(()),
+      StageAction::Viewport
+      | StageAction::Edit(_)
+      | StageAction::ImportGlb
+      | StageAction::OpenProject
+      | StageAction::SaveProject => return Ok(()),
+    }
+    if changes_membership {
+      self.assets.sync(self.editor.document(), &self.asset_directory);
     }
     self.invalidate();
     Ok(())
   }
 
   fn add_primitive(&mut self, shape: PrimitiveKind) -> Result<(), StageError> {
-    let number = self.next_node;
-    let id = format!("primitive-{number}");
+    if self.editor.document().nodes().len() >= project::MAX_PROJECT_NODES {
+      self.maybe_notice = Some(format!("This Stage can hold {} objects.", project::MAX_PROJECT_NODES));
+      return Ok(());
+    }
+    let (id, number) = self.next_object_id("primitive");
     let name = format!("{} {number}", primitive_name(shape));
     let angle = number as f64 * 2.4;
     let height = if shape == PrimitiveKind::Plane { 0.01 } else { 0.5 };
     let node = primitive(&id, &name, shape, [2.2 * angle.cos(), height, 2.2 * angle.sin()]);
     self.editor.execute(SceneCommand::AddNode(node))?;
-    self.next_node += 1;
     self.select(Some(id))?;
     self.maybe_notice = Some(format!("{name} added."));
     Ok(())
+  }
+
+  fn next_object_id(&mut self, prefix: &str) -> (String, u64) {
+    loop {
+      let number = self.next_node;
+      self.next_node = number.wrapping_add(1);
+      let id = format!("{prefix}-{number}");
+      if self.editor.document().node(&id).is_none() {
+        return (id, number);
+      }
+    }
   }
 
   fn begin_selection(&mut self, projection: Projection, point: Vec2) {
@@ -549,8 +784,8 @@ impl Stage {
     }
     let maybe_id = projection
       .ray(point)
-      .and_then(|ray| pick_node(self.editor.document(), ray))
-      .map(|node| node.id.clone());
+      .and_then(|ray| self.scene_hit(ray, false))
+      .map(|(node, _)| node.id.clone());
     if let Err(error) = self.select(maybe_id) {
       self.maybe_notice = Some(error.to_string());
     }
@@ -586,9 +821,10 @@ impl Stage {
     if let Some(rect) = self.maybe_rect
       && let Some((node, pose)) = self.selected_pose()
       && pose.visible
-      && let Some(radius) = shape(node).and_then(|shape| pose.bounds_radius(shape))
+      && let Some((min, max)) = self.model_bounds(node)
     {
-      self.camera.frame(pose.center(), radius, rect);
+      let (min, max) = pose.world_bounds(min, max);
+      self.camera.frame((min + max) * 0.5, (max - min).length() * 0.4, rect);
       self.camera_changed();
       self.maybe_notice = Some("Selected object framed.".into());
     }
@@ -680,6 +916,147 @@ impl Stage {
     Some((node, pose))
   }
 
+  fn asset_status(&self, node: &StageNode) -> Option<view::ModelStatus<'_>> {
+    Some(match self.assets.status(&node.id)? {
+      AssetStatus::Loading => view::ModelStatus::Loading,
+      AssetStatus::Failed(error) => view::ModelStatus::Failed(error),
+      AssetStatus::Ready => {
+        if let Some(error) = self.gpu_issue(&node.id) {
+          view::ModelStatus::Failed(error)
+        } else {
+          view::ModelStatus::Ready
+        }
+      },
+    })
+  }
+
+  fn gpu_issue(&self, id: &str) -> Option<&str> {
+    let (key, _) = self.assets.model(id)?;
+    self
+      .gpu_asset_issues
+      .iter()
+      .find(|issue| issue.key == key)
+      .map(|issue| issue.message.as_str())
+  }
+
+  fn model_bounds(&self, node: &StageNode) -> Option<(Vec3, Vec3)> {
+    if let Some(half) = shape(node).and_then(primitive_half_extent) {
+      return Some((-half, half));
+    }
+    let (key, asset) = self.assets.model(&node.id)?;
+    if self.gpu_asset_issues.iter().any(|issue| issue.key == key) {
+      return None;
+    }
+    Some((Vec3::from_array(asset.bounds.min), Vec3::from_array(asset.bounds.max)))
+  }
+
+  fn scene_hit(&self, ray: Ray, use_surface: bool) -> Option<(&StageNode, f32)> {
+    let document = self.editor.document();
+    let mut maybe_nearest: Option<(&StageNode, f32)> = None;
+    for node in document.nodes() {
+      let Some((min, max)) = self.model_bounds(node) else {
+        continue;
+      };
+      let Some(pose) = world_pose(document, &node.id, None).filter(|pose| pose.visible) else {
+        continue;
+      };
+      let Some(bounds) = ray.bounds_distance(pose, min, max) else {
+        continue;
+      };
+      let nearest = maybe_nearest.map_or(f32::INFINITY, |(_, distance)| distance);
+      if bounds >= nearest {
+        continue;
+      }
+      let distance = if !use_surface {
+        Some(bounds)
+      } else if let Some(shape) = shape(node) {
+        ray.primitive_surface(pose, shape)
+      } else {
+        ray
+          .in_model(pose.matrix)
+          .zip(self.assets.model(&node.id))
+          .and_then(|(ray, (_, asset))| mesh_surface(ray, asset))
+      };
+      if let Some(distance) = distance.filter(|distance| *distance < nearest) {
+        maybe_nearest = Some((node, distance));
+      }
+    }
+    maybe_nearest
+  }
+
+  fn frame_scene(&mut self, rect: ViewportRect) {
+    let document = self.editor.document();
+    let bounds = document
+      .nodes()
+      .iter()
+      .filter_map(|node| {
+        let pose = world_pose(document, &node.id, None).filter(|pose| pose.visible)?;
+        let (min, max) = self.model_bounds(node)?;
+        Some(pose.world_bounds(min, max))
+      })
+      .reduce(|(min, max), (other_min, other_max)| (min.min(other_min), max.max(other_max)));
+    if let Some((min, max)) = bounds {
+      self.camera.frame((min + max) * 0.5, (max - min).length() * 0.5, rect);
+      self.camera_changed();
+    }
+  }
+
+  fn start_project(&mut self, task: ProjectTask, message: &str) {
+    if self.project_busy() {
+      return;
+    }
+    self.maybe_project_error = None;
+    match ProjectJob::start(task) {
+      Ok(job) => {
+        self.maybe_project_job = Some(job);
+        self.maybe_notice = Some(message.into());
+      },
+      Err(error) => self.project_error(error),
+    }
+  }
+
+  fn poll_project(&mut self) {
+    let Some(result) = self.maybe_project_job.as_ref().and_then(ProjectJob::poll) else {
+      return;
+    };
+    self.maybe_project_job = None;
+    match result {
+      Ok(ProjectCompleted::Open {
+        path,
+        document,
+        started,
+      }) => {
+        self.cancel_gesture();
+        self.asset_directory = project::directory(&path).to_owned();
+        self.assets.replace_scene(&document, &self.asset_directory);
+        self.editor = SceneEditor::new(*document);
+        self.editor.set_tool(StageTool::Translate);
+        self.camera = OrbitCamera::new(Vec3::new(0.0, 0.42, 0.0), 0.65, 0.55, 7.1);
+        self.camera_changed();
+        let selection = self.editor.document().nodes().first().map(|node| node.id.clone());
+        let _ = self.editor.set_selection(selection);
+        self.outliner_page = 0;
+        self.frame_project_after_load = true;
+        self.maybe_image = None;
+        self.maybe_open_started = Some(started);
+        self.gpu_asset_issues.clear();
+        self.gpu_asset_issue_count = 0;
+        self.maybe_project_path = Some(path);
+        self.maybe_notice = Some("Stage project opened.".into());
+      },
+      Ok(ProjectCompleted::Save(path)) => {
+        self.maybe_project_path = Some(path);
+        self.maybe_notice = Some("Stage project saved.".into());
+      },
+      Err(error) => self.project_error(error),
+    }
+  }
+
+  fn project_error(&mut self, error: String) {
+    self.maybe_notice = Some(error.clone());
+    self.maybe_project_error = Some(error);
+  }
+
   fn sync_outliner(&mut self) {
     let nodes = self.editor.document().nodes();
     self.outliner_page = self
@@ -699,6 +1076,7 @@ impl Stage {
   }
 
   fn camera_changed(&mut self) {
+    self.frame_project_after_load = false;
     if let Err(error) = self.editor.set_viewport_camera(self.camera.session_camera()) {
       self.maybe_notice = Some(error.to_string());
     }
@@ -743,6 +1121,7 @@ impl Stage {
     let stamp = Stamp {
       camera: self.camera,
       revision: self.revision,
+      scene: self.assets.scene(),
       sent: Instant::now(),
     };
     let input = self.render_input(projection);
@@ -754,7 +1133,7 @@ impl Stage {
     }
   }
 
-  fn render_input(&self, projection: Projection) -> RenderInput {
+  fn render_input(&mut self, projection: Projection) -> RenderInput {
     let rect = projection.rect;
     let scale = rect.scale.min(MAX_TEXTURE_EDGE / rect.size.max_element());
     let session = self.editor.session();
@@ -776,8 +1155,28 @@ impl Stage {
         })
       })
       .collect();
+    let assets = document
+      .nodes()
+      .iter()
+      .filter_map(|node| {
+        let pose = world_pose(document, &node.id, session.maybe_drag_preview.as_ref()).filter(|pose| pose.visible)?;
+        let (key, asset) = self.assets.model_for_render(&node.id)?;
+        Some(RenderAsset {
+          key,
+          asset,
+          matrix: pose.matrix.to_cols_array_2d(),
+          selected: session.maybe_selected_node.as_deref() == Some(node.id.as_str()),
+          maybe_color: node.material.maybe_color.as_ref().and_then(material_color),
+          maybe_metallic: node
+            .material
+            .maybe_metalness
+            .map(|metallic| metallic.clamp(0.0, 1.0) as f32),
+        })
+      })
+      .collect();
     let overlays = self
       .selected_pose()
+      .filter(|(node, _)| self.model_bounds(node).is_some())
       .and_then(|(_, pose)| Gizmo::new(pose, projection, session.tool, self.space))
       .map_or_else(Vec::new, |gizmo| {
         let active = match &self.maybe_gesture {
@@ -792,6 +1191,7 @@ impl Stage {
       view_projection: projection.view_projection.to_cols_array_2d(),
       eye: projection.eye.to_array(),
       objects,
+      assets,
       overlays,
       palette: ViewportPalette {
         background: components(t::STAGE_BACKGROUND),
@@ -954,6 +1354,33 @@ fn components(color: ThemeColor) -> [f32; 4] {
 fn rgb24(color: u32) -> [f32; 4] {
   let [_, r, g, b] = color.to_be_bytes();
   [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+fn material_color(color: &MaterialColor) -> Option<[f32; 4]> {
+  match color {
+    MaterialColor::Rgb(rgb) => Some(rgb24(*rgb)),
+    MaterialColor::Text(hex) => u32::from_str_radix(hex.strip_prefix('#')?.get(..6)?, 16)
+      .ok()
+      .map(rgb24),
+  }
+}
+
+fn mesh_surface(ray: Ray, asset: &DecodedAsset) -> Option<f32> {
+  asset
+    .meshes
+    .iter()
+    .flat_map(|mesh| {
+      mesh.indices.as_chunks::<3>().0.iter().filter_map(|[a, b, c]| {
+        let point = |index| {
+          mesh
+            .vertices
+            .get(index as usize)
+            .map(|vertex| Vec3::from_array(vertex.position))
+        };
+        ray.triangle_distance(point(*a)?, point(*b)?, point(*c)?)
+      })
+    })
+    .min_by(f32::total_cmp)
 }
 
 fn to_vec(point: Point<Logical>) -> Vec2 {

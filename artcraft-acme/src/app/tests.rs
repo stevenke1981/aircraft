@@ -10,6 +10,48 @@ use crate::stage::FieldGroup;
 use crate::view_model::Media;
 
 #[test]
+fn stage_asset_retry_keeps_keyboard_focus_in_the_outliner() {
+  use artcraft_stage::{AssetReference, NodeKind, StageDocument, StageNode, project};
+
+  let folder = tempfile::tempdir().unwrap();
+  let path = folder.path().join("missing.stage.json");
+  let node = StageNode::new(
+    "missing",
+    "Missing geometry",
+    NodeKind::Asset {
+      reference: AssetReference::LocalPath("missing.glb".into()),
+    },
+  );
+  let document = StageDocument::from_parts(vec![node], vec![], None).unwrap();
+  project::save(&path, &document, Some(folder.path())).unwrap();
+  let retry = Action::Stage(StageAction::RetryAsset("missing".into()));
+  let mut app = App::new(Workspace::mock(), Page::Stage).unwrap();
+  app.open_stage_project(path);
+  let start = Instant::now();
+  let frame = loop {
+    let frame = minimum_frame(&mut app);
+    if app.controls.id(&retry).is_some() {
+      break frame;
+    }
+    assert!(
+      start.elapsed() < std::time::Duration::from_secs(4),
+      "Missing asset did not expose Retry"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(4));
+  };
+  assert!(find_node(&frame, Role::Button, "Retry").supports_action(AccessAction::Click));
+  assert!(find_node(&frame, Role::Group, "Inspector").bounds().unwrap().y1 <= f64::from(t::WINDOW_MIN_HEIGHT));
+  app.focus_action(&retry).unwrap();
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+  let frame = minimum_frame(&mut app);
+  let row = app
+    .controls
+    .id(&Action::Stage(StageAction::Select("missing".into())))
+    .unwrap();
+  assert_eq!(frame.access.focus, to_access_id(row));
+}
+
+#[test]
 fn stage_keyboard_edits_outliner_and_history_at_minimum_size() {
   let mut app = App::new(Workspace::mock(), Page::Stage).unwrap();
   let mut frame = app.frame(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT, 1.5).unwrap();

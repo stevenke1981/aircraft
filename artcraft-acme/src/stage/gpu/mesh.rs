@@ -81,21 +81,24 @@ impl Mesh {
 
 impl MeshInstance {
   pub(super) fn new(object: &RenderObject) -> Self {
-    // Give the cofactors a common scale to avoid overflow. Unlike matrix
-    // inversion, they still resolve normals on a plane flattened along one axis.
-    let [a, b, c] = [0, 1, 2].map(|column| {
-      let [x, y, z, _] = object.matrix[column];
-      Vec3::new(x, y, z)
-    });
-    let common_scale = a.abs().max(b.abs()).max(c.abs()).max_element().max(f32::MIN_POSITIVE);
-    let [a, b, c] = [a, b, c].map(|axis| axis / common_scale);
-    let handedness = if a.dot(b.cross(c)) < 0.0 { -1.0 } else { 1.0 };
-    Self {
-      world: object.matrix,
-      normal: [b.cross(c), c.cross(a), a.cross(b)].map(|axis| (axis * handedness).to_array()),
-      color: linear_color(object.color),
-    }
+    let (normal, _) = normal_transform(&object.matrix);
+    Self { world: object.matrix, normal, color: linear_color(object.color) }
   }
+}
+
+pub(super) fn normal_transform(matrix: &[[f32; 4]; 4]) -> ([[f32; 3]; 3], f32) {
+  // Give the cofactors a common scale to avoid overflow. Unlike matrix
+  // inversion, they still resolve normals on a plane flattened along one axis.
+  let [a, b, c] = [0, 1, 2].map(|column| {
+    let [x, y, z, _] = matrix[column];
+    Vec3::new(x, y, z)
+  });
+  let common_scale = a.abs().max(b.abs()).max(c.abs()).max_element().max(f32::MIN_POSITIVE);
+  let [a, b, c] = [a, b, c].map(|axis| axis / common_scale);
+  let cross = b.cross(c);
+  let handedness = if a.dot(cross) < 0.0 { -1.0 } else { 1.0 };
+  let normal = [cross, c.cross(a), a.cross(b)].map(|axis| (axis * handedness).to_array());
+  (normal, handedness)
 }
 
 fn cube() -> (Vec<MeshVertex>, Vec<u32>) {

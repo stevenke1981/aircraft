@@ -31,6 +31,9 @@ pub(super) struct Panel<'a> {
   pub can_edit: bool,
   pub fields: [String; 9],
   pub notice: Option<&'a str>,
+  pub maybe_project_name: Option<&'a str>,
+  pub project_busy: bool,
+  pub asset_capacity: usize,
 }
 
 pub(super) struct ObjectRow<'a> {
@@ -40,7 +43,15 @@ pub(super) struct ObjectRow<'a> {
   pub visible: bool,
   pub locked: bool,
   pub supported: bool,
+  pub maybe_model: Option<ModelStatus<'a>>,
   pub selected: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ModelStatus<'a> {
+  Loading,
+  Ready,
+  Failed(&'a str),
 }
 
 pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
@@ -48,12 +59,18 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
   let heading_size = if width < t::SPLASH_WIDTH { t::DIALOG_HEADING } else { t::DISPLAY_SIZE };
   let heading_height = line_height(heading_size).max(t::CONTROL_H);
   let toolbar_height = t::NAV_COMPACT_HEIGHT + 2.0 * (t::XS + t::LINE_W);
-  let work_height = (height - heading_height - toolbar_height - 4.0 * t::SM).max(t::GALLERY_MIN_HEIGHT);
+  let work_height =
+    (height - heading_height - toolbar_height - t::NAV_HEIGHT - 5.0 * t::SM).max(t::GALLERY_MIN_HEIGHT);
   let side_width = t::LIGHTBOX_INFO_WIDTH;
   let viewport_width = width - side_width - t::MD;
-  let compact_outliner = work_height < sidebar_height(1);
-  let compact_inspector = work_height < sidebar_height(2);
   let selected = panel.nodes.iter().find(|node| node.selected);
+  let status_height = selected
+    .filter(|node| matches!(node.maybe_model, Some(ModelStatus::Failed(_))))
+    .map_or(0.0, |_| model_error_height() + t::XS);
+  let count = panel.nodes.len();
+  let compact_outliner = count > 1 && work_height < sidebar_height(1, count) + status_height;
+  let columns = if compact_outliner { 2 } else { 1 };
+  let compact_inspector = work_height < sidebar_height(columns, count) + status_height;
 
   column()
     .key("stage-workspace")
@@ -62,6 +79,7 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
     .py(t::SM)
     .gap(t::SM)
     .child(header(width, heading_size, heading_height))
+    .child(project_controls(&panel, width))
     .child(toolbar(&panel, width, toolbar_height, selected))
     .child(
       row()
@@ -75,11 +93,58 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
             .key("stage-sidebar")
             .w(Length::px(side_width))
             .gap(t::XS)
-            .child(outliner(&panel, side_width, compact_outliner))
+            .child(outliner(&panel, selected, side_width, compact_outliner))
             .child(inspector(&panel, selected, side_width, compact_inspector)),
         ),
     )
     .build()
+}
+
+fn project_controls(panel: &Panel<'_>, width: f32) -> Node {
+  let mut controls = row()
+    .key("stage-project-controls")
+    .size(width, t::NAV_HEIGHT)
+    .items_center()
+    .gap(t::SM)
+    .child(action(
+      "stage-project-open",
+      "Open project",
+      112.0,
+      StageAction::OpenProject,
+      !panel.project_busy,
+    ))
+    .child(action(
+      "stage-project-save",
+      "Save project",
+      112.0,
+      StageAction::SaveProject,
+      !panel.project_busy,
+    ))
+    .child(action(
+      "stage-import-glb",
+      "Import GLB",
+      108.0,
+      StageAction::ImportGlb,
+      true,
+    ))
+    .child(
+      label_builder("Library models unavailable")
+        .w(Length::px(180.0))
+        .font_size(t::STAGE_HINT_SIZE)
+        .color(t::MUTED)
+        .build(),
+    );
+  if let Some(name) = panel.maybe_project_name {
+    controls = controls.child(
+      label_builder(name)
+        .w(Length::px((width - 554.0).max(0.0)))
+        .font_size(t::STAGE_HINT_SIZE)
+        .truncate(true)
+        .color(t::MUTED)
+        .build(),
+    );
+  }
+  controls.build()
 }
 
 fn header(width: f32, font_size: f32, height: f32) -> Node {
@@ -128,8 +193,17 @@ fn toolbar(panel: &Panel<'_>, width: f32, height: f32, selected: Option<&ObjectR
     (StageTool::Scale, "Scale"),
   ] {
     modes = modes.child(
-      toggle(format!("stage-tool/{label}"), label, t::COUNT_WIDTH, panel.tool == tool)
-        .on_click(Action::Stage(StageAction::Tool(tool))),
+      toggle(
+        format!("stage-tool/{label}"),
+        label,
+        if tool == StageTool::Rotate {
+          t::COUNT_WIDTH + t::MD
+        } else {
+          t::COUNT_WIDTH
+        },
+        panel.tool == tool,
+      )
+      .on_click(Action::Stage(StageAction::Tool(tool))),
     );
   }
   let local = panel.space == Space::Local;
@@ -203,11 +277,13 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
     panel.render_state.unwrap_or("The viewport could not start.")
   } else {
     let fallback = if panel.image.is_some() {
-      "Right-drag to orbit · Middle-drag to pan · Wheel to zoom"
+      "Right-drag orbit · Middle-drag pan · Wheel zoom"
     } else {
       "Preparing the 3D viewport…"
     };
-    panel.notice.or(panel.render_state).unwrap_or(fallback)
+    let capacity =
+      (panel.asset_capacity != 0).then_some("Some models could not be drawn. Select a placeholder for details.");
+    panel.notice.or(capacity).or(panel.render_state).unwrap_or(fallback)
   };
   let retry_width = if panel.render_error { t::GALLERY_ACTION_W + t::XS } else { 0.0 };
   let ink = if panel.render_error { t::BAD } else { t::MUTED };
@@ -216,7 +292,7 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
     label_builder(text)
       .w(Length::px(width - 2.0 * t::SM - retry_width))
       .max_h(Length::px(t::NAV_HEIGHT))
-      .font_size(t::HUD_SIZE)
+      .font_size(t::STAGE_HINT_SIZE)
       .wrap(LabelWrap::Word)
       .color(ink)
       .live(live)
@@ -239,7 +315,7 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
       row().key("stage-viewport-shortcuts").px(t::SM).child(
         label_builder(hint)
           .w(Length::px(width - 2.0 * t::SM))
-          .font_size(t::HUD_SIZE)
+          .font_size(t::STAGE_HINT_SIZE)
           .truncate(true)
           .color(ink)
           .live(LivePoliteness::Polite)
@@ -249,7 +325,7 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
     .build()
 }
 
-fn outliner(panel: &Panel<'_>, width: f32, compact: bool) -> Node {
+fn outliner(panel: &Panel<'_>, selected: Option<&ObjectRow<'_>>, width: f32, compact: bool) -> Node {
   let inner = card_inner(width);
   let count = panel.nodes.len();
   let page_count = count.div_ceil(OBJECTS_PER_PAGE).max(1);
@@ -259,7 +335,10 @@ fn outliner(panel: &Panel<'_>, width: f32, compact: bool) -> Node {
   let columns = if compact { 2 } else { 1 };
   let item_width = (inner - (columns - 1) as f32 * t::XS) / columns as f32;
   let page_button_width = t::COUNT_WIDTH + t::LG;
-  let mut listing = column().key("stage-object-list").size(inner, outliner_list_height(columns)).gap(t::XS);
+  let mut listing = column()
+    .key("stage-object-list")
+    .size(inner, outliner_list_height(columns, count))
+    .gap(t::XS);
   for (slot, objects) in panel.nodes[first..last].chunks(columns).enumerate() {
     let mut line = row().key(format!("stage-object-line/{slot}")).gap(t::XS);
     for object in objects {
@@ -271,7 +350,7 @@ fn outliner(panel: &Panel<'_>, width: f32, compact: bool) -> Node {
     listing = listing.child(ui::body("Add a primitive to start.", t::MUTED));
   }
 
-  card("stage-outliner", width)
+  let mut outliner = card("stage-outliner", width)
     .child(
       row()
         .key("stage-outliner-heading")
@@ -287,8 +366,9 @@ fn outliner(panel: &Panel<'_>, width: f32, compact: bool) -> Node {
             .build(),
         ),
     )
-    .child(listing)
-    .child(
+    .child(listing);
+  if page_count > 1 {
+    outliner = outliner.child(
       row()
         .key("stage-outliner-pagination")
         .items_center()
@@ -310,8 +390,38 @@ fn outliner(panel: &Panel<'_>, width: f32, compact: bool) -> Node {
           StageAction::OutlinerPage(1),
           page + 1 < page_count,
         )),
-    )
-    .build()
+    );
+  }
+  if let Some(object) = selected
+    && let Some(ModelStatus::Failed(error)) = object.maybe_model
+  {
+    let retry_width = t::COUNT_WIDTH;
+    outliner = outliner.child(
+      row()
+        .key("stage-asset-error")
+        .size(inner, model_error_height())
+        .items_center()
+        .gap(t::XS)
+        .child(
+          label_builder(error)
+            .w(Length::px(inner - retry_width - t::XS))
+            .max_h(Length::px(model_error_height()))
+            .font_size(t::STAGE_HINT_SIZE)
+            .wrap(LabelWrap::Word)
+            .color(t::BAD)
+            .live(LivePoliteness::Polite)
+            .build(),
+        )
+        .child(action(
+          "stage-asset-retry",
+          "Retry",
+          retry_width,
+          StageAction::RetryAsset(object.id.to_owned()),
+          true,
+        )),
+    );
+  }
+  outliner.build()
 }
 
 fn object_selector(object: &ObjectRow<'_>, width: f32, compact: bool) -> Node {
@@ -329,7 +439,7 @@ fn object_selector(object: &ObjectRow<'_>, width: f32, compact: bool) -> Node {
 
 fn inspector(panel: &Panel<'_>, selected: Option<&ObjectRow<'_>>, width: f32, compact: bool) -> Node {
   let inner = card_inner(width);
-  let label_width = if compact { t::COUNT_WIDTH + t::XS } else { 0.0 };
+  let label_width = if compact { t::COUNT_WIDTH + t::MD } else { 0.0 };
   let field_width = (inner - 2.0 * t::XS - if compact { label_width + t::XS } else { 0.0 }) / 3.0;
   let heading = selected.map_or_else(|| "No selection".to_owned(), object_title);
   let mut axes = row().key("stage-inspector-axes").gap(t::XS);
@@ -430,6 +540,11 @@ fn object_title(object: &ObjectRow<'_>) -> String {
 }
 
 fn object_state(object: &ObjectRow<'_>) -> Option<&'static str> {
+  match object.maybe_model {
+    Some(ModelStatus::Loading) => return Some("Loading"),
+    Some(ModelStatus::Failed(_)) => return Some("Placeholder"),
+    _ => {},
+  }
   match (object.supported, object.visible, object.locked) {
     (false, _, _) => Some("Unavailable"),
     (true, false, true) => Some("Hidden, locked"),
@@ -481,23 +596,32 @@ fn line_height(size: f32) -> f32 {
 }
 
 fn viewport_footer_height() -> f32 {
-  t::NAV_HEIGHT + line_height(t::HUD_SIZE) + t::XS
+  t::NAV_HEIGHT + line_height(t::STAGE_HINT_SIZE) + t::XS
+}
+
+fn model_error_height() -> f32 {
+  3.0 * line_height(t::STAGE_HINT_SIZE)
 }
 
 fn card_inner(width: f32) -> f32 {
   width - 2.0 * (t::SM + t::LINE_W)
 }
 
-fn outliner_list_height(columns: usize) -> f32 {
-  let rows = OBJECTS_PER_PAGE.div_ceil(columns) as f32;
+fn outliner_list_height(columns: usize, count: usize) -> f32 {
+  let rows = count.clamp(1, OBJECTS_PER_PAGE).div_ceil(columns) as f32;
   rows * t::NAV_COMPACT_HEIGHT + (rows - 1.0) * t::XS
 }
 
-fn sidebar_height(outliner_columns: usize) -> f32 {
+fn sidebar_height(outliner_columns: usize, count: usize) -> f32 {
   let padding = 2.0 * t::SM;
   // Include the extra vertical space in AcmeUI's measured HUD captions.
   let caption = line_height(t::HUD_SIZE) + 2.0 * t::LINE_W;
-  let outliner = padding + caption + outliner_list_height(outliner_columns) + t::NAV_COMPACT_HEIGHT + 2.0 * t::XS;
+  let pagination = if count > OBJECTS_PER_PAGE {
+    t::NAV_COMPACT_HEIGHT + t::XS
+  } else {
+    0.0
+  };
+  let outliner = padding + caption + outliner_list_height(outliner_columns, count) + pagination + t::XS;
   let inspector = padding + 5.0 * caption + 3.0 * t::CONTROL_H + t::NAV_COMPACT_HEIGHT + 8.0 * t::XS;
   outliner + inspector + t::XS
 }

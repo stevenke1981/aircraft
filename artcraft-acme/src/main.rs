@@ -45,6 +45,9 @@ fn run() -> Result<()> {
   let diagnostics = Diagnostics::from_env()?;
   if diagnostics.screenshot_exit && diagnostics.mock {
     let mut app = App::new(Workspace::mock(), diagnostics.page)?;
+    if let Some(path) = diagnostics.maybe_stage_project {
+      app.open_stage_project(path);
+    }
     let path = diagnostics.maybe_screenshot.context("missing screenshot output path")?;
     let (width, height) = diagnostics.screenshot_size;
     let scale = diagnostics.screenshot_scale;
@@ -56,7 +59,7 @@ fn run() -> Result<()> {
       }
       app.request_stage_frame();
       ensure!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < Duration::from_secs(30),
         "Timed out waiting for the viewport screenshot"
       );
       thread::sleep(Duration::from_millis(8));

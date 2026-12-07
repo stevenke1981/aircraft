@@ -20,6 +20,7 @@ pub(super) struct Job {
 pub(super) struct Stamp {
   pub camera: OrbitCamera,
   pub revision: u64,
+  pub scene: u64,
   pub sent: Instant,
 }
 

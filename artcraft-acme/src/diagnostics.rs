@@ -22,6 +22,14 @@ pub(crate) struct Diagnostics {
   pub mock: bool,
   pub screenshot_size: (u32, u32),
   pub screenshot_scale: f32,
+  pub maybe_stage_project: Option<PathBuf>,
+  pub maybe_window_spec: Option<WindowSpec>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowSpec {
+  pub size: (u32, u32),
+  pub scale: f64,
 }
 
 impl Diagnostics {
@@ -68,6 +76,20 @@ impl Diagnostics {
       },
       None => 1.0,
     };
+    let maybe_stage_project = env::var_os("ARTCRAFT_STAGE_PROJECT").map(PathBuf::from);
+    ensure!(
+      maybe_stage_project.is_none() || page == Page::Stage,
+      "ARTCRAFT_STAGE_PROJECT requires ARTCRAFT_PAGE=stage"
+    );
+    let stage_window = env::var_os("ARTCRAFT_STAGE_WINDOW").as_deref() == Some(OsStr::new("1"));
+    ensure!(
+      !stage_window || mock && page == Page::Stage,
+      "ARTCRAFT_STAGE_WINDOW requires the Stage in mock mode"
+    );
+    let maybe_window_spec = stage_window.then_some(WindowSpec {
+      size: screenshot_size,
+      scale: f64::from(screenshot_scale),
+    });
     Ok(Self {
       page,
       maybe_screenshot,
@@ -76,6 +98,8 @@ impl Diagnostics {
       mock,
       screenshot_size,
       screenshot_scale,
+      maybe_stage_project,
+      maybe_window_spec,
     })
   }
 }

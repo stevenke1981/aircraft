@@ -4,9 +4,9 @@ use std::num::NonZeroU64;
 use super::mesh::MESH_LAYOUT;
 use super::{OVERLAY_LAYOUT, SceneUniform};
 
-const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(super) const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-const SELECTION: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+pub(super) const SELECTION: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 pub(super) struct Pipelines {
   pub(super) scene_layout: wgpu::BindGroupLayout,
@@ -32,16 +32,16 @@ pub(super) struct Targets {
   maybe_selection_msaa: Option<wgpu::TextureView>,
 }
 
-struct PipelineSpec<'a> {
-  label: &'static str,
-  vertex: &'static str,
-  fragment: &'static str,
-  layout: Option<&'a wgpu::PipelineLayout>,
-  buffers: &'a [wgpu::VertexBufferLayout<'a>],
-  format: wgpu::TextureFormat,
-  blend: Option<wgpu::BlendState>,
-  depth: Option<wgpu::DepthStencilState>,
-  samples: u32,
+pub(super) struct PipelineSpec<'a> {
+  pub(super) label: &'static str,
+  pub(super) vertex: &'static str,
+  pub(super) fragment: &'static str,
+  pub(super) layout: Option<&'a wgpu::PipelineLayout>,
+  pub(super) buffers: &'a [wgpu::VertexBufferLayout<'a>],
+  pub(super) format: wgpu::TextureFormat,
+  pub(super) blend: Option<wgpu::BlendState>,
+  pub(super) depth: Option<wgpu::DepthStencilState>,
+  pub(super) samples: u32,
 }
 
 impl Pipelines {
@@ -250,7 +250,7 @@ impl Targets {
   }
 }
 
-fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, spec: PipelineSpec<'_>) -> wgpu::RenderPipeline {
+pub(super) fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, spec: PipelineSpec<'_>) -> wgpu::RenderPipeline {
   device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
     label: Some(spec.label),
     layout: spec.layout,
@@ -311,7 +311,7 @@ fn attachment<'a>(
   }
 }
 
-fn depth_state(writes: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
+pub(super) fn depth_state(writes: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
   wgpu::DepthStencilState {
     format: DEPTH,
     depth_write_enabled: Some(writes),

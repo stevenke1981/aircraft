@@ -19,20 +19,70 @@ use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::app::{App, Effect};
-use crate::diagnostics::{self, Diagnostics};
+use crate::diagnostics::{self, Diagnostics, WindowSpec};
 use crate::local_media::{Dialog as LocalDialog, Mode as LocalMode};
 use crate::paint::Dialog as PaintDialog;
 use crate::server_tools::Tool;
-use crate::stage::StageButton;
+use crate::stage::{StageButton, StageDialog};
 use crate::theme as t;
 use crate::workspace::Workspace;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+#[cfg(windows)]
+fn screen_pointer(_window: &Window) -> Option<(f64, f64)> {
+  // winit's OLE drop event carries the file path without the drop coordinates.
+  inputkit::mouse::try_position().map(|(x, y)| (f64::from(x), f64::from(y)))
+}
+
+#[cfg(target_os = "macos")]
+fn screen_pointer(window: &Window) -> Option<(f64, f64)> {
+  use core_graphics::event::CGEvent;
+  use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+  let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+  let point = CGEvent::new(source).ok()?.location();
+  let scale = window.scale_factor();
+  Some((point.x * scale, point.y * scale))
+}
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "freebsd",
+  target_os = "openbsd",
+  target_os = "netbsd",
+  target_os = "dragonfly"
+))]
+fn screen_pointer(_window: &Window) -> Option<(f64, f64)> {
+  use x11rb::connection::Connection;
+  use x11rb::protocol::xproto::ConnectionExt;
+
+  let (connection, screen) = x11rb::connect(None).ok()?;
+  let root = connection.setup().roots.get(screen)?.root;
+  let point = connection.query_pointer(root).ok()?.reply().ok()?;
+  point
+    .same_screen
+    .then_some((f64::from(point.root_x), f64::from(point.root_y)))
+}
+
+#[cfg(not(any(
+  windows,
+  target_os = "macos",
+  target_os = "linux",
+  target_os = "freebsd",
+  target_os = "openbsd",
+  target_os = "netbsd",
+  target_os = "dragonfly"
+)))]
+fn screen_pointer(_window: &Window) -> Option<(f64, f64)> {
+  None
+}
+
 struct Host {
   app: App,
   proxy: EventLoopProxy<HostEvent>,
   maybe_window: Option<LiveWindow>,
+  maybe_window_spec: Option<WindowSpec>,
   maybe_screenshot: Option<PathBuf>,
   maybe_access_dump: Option<PathBuf>,
   screenshot_exit: bool,
@@ -57,6 +107,8 @@ struct LiveWindow {
   modifiers: ModifiersState,
   maybe_drag_press: Option<(Instant, Point<Logical>)>,
   ime_allowed: bool,
+  maybe_scale: Option<f64>,
+  maybe_previous_present: Option<Instant>,
 }
 
 pub(crate) fn run(diagnostics: Diagnostics) -> Result<()> {
@@ -67,10 +119,15 @@ pub(crate) fn run(diagnostics: Diagnostics) -> Result<()> {
   } else {
     Workspace::online(Arc::new(ProxyRepaint(proxy.clone())))
   };
+  let mut app = App::new(workspace, diagnostics.page)?;
+  if let Some(path) = diagnostics.maybe_stage_project {
+    app.open_stage_project(path);
+  }
   let mut host = Host {
-    app: App::new(workspace, diagnostics.page)?,
+    app,
     proxy,
     maybe_window: None,
+    maybe_window_spec: diagnostics.maybe_window_spec,
     maybe_screenshot: diagnostics.maybe_screenshot,
     maybe_access_dump: diagnostics.maybe_access_dump,
     screenshot_exit: diagnostics.screenshot_exit,
@@ -103,7 +160,7 @@ impl Repaint for ProxyRepaint {
 impl ApplicationHandler<HostEvent> for Host {
   fn resumed(&mut self, event_loop: &ActiveEventLoop) {
     if self.maybe_window.is_none() {
-      match LiveWindow::new(event_loop, self.proxy.clone()) {
+      match LiveWindow::new(event_loop, self.proxy.clone(), self.maybe_window_spec) {
         Ok(window) => self.maybe_window = Some(window),
         Err(error) => {
           self.maybe_failure = Some(error);
@@ -203,14 +260,31 @@ impl Host {
 }
 
 impl LiveWindow {
-  fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<HostEvent>) -> Result<Self> {
+  fn new(
+    event_loop: &ActiveEventLoop,
+    proxy: EventLoopProxy<HostEvent>,
+    maybe_spec: Option<WindowSpec>,
+  ) -> Result<Self> {
     let mut attributes = Window::default_attributes()
       .with_title("ArtCraft")
       .with_inner_size(LogicalSize::new(t::WINDOW_WIDTH, t::WINDOW_HEIGHT))
       .with_min_inner_size(LogicalSize::new(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT))
       .with_decorations(false)
       .with_visible(false);
-    if let Some(monitor) = event_loop.primary_monitor() {
+    if let Some(spec) = maybe_spec {
+      let actual = LogicalSize::new(spec.size.0, spec.size.1).to_physical::<u32>(spec.scale);
+      attributes = attributes.with_inner_size(actual).with_min_inner_size(
+        LogicalSize::new(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT).to_physical::<u32>(spec.scale),
+      );
+      if let Some(monitor) = event_loop.primary_monitor() {
+        let physical = monitor.size();
+        let origin = monitor.position();
+        attributes = attributes.with_position(PhysicalPosition::new(
+          origin.x + (physical.width.saturating_sub(actual.width) / 2) as i32,
+          origin.y + (physical.height.saturating_sub(actual.height) / 3) as i32,
+        ));
+      }
+    } else if let Some(monitor) = event_loop.primary_monitor() {
       let scale = monitor.scale_factor();
       let physical = monitor.size();
       let logical = physical.to_logical::<f32>(scale);
@@ -227,11 +301,20 @@ impl LiveWindow {
     let window = Arc::new(event_loop.create_window(attributes).context("open ArtCraft window")?);
     let access = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
     let size = window.inner_size();
-    let renderer =
-      pollster::block_on(Renderer::new(window.clone(), size.width, size.height, window.scale_factor() as f32))
-        .context("initialize AcmeUI wgpu renderer")?;
+    let maybe_scale = maybe_spec.map(|spec| spec.scale);
+    let scale = maybe_scale.unwrap_or_else(|| window.scale_factor());
+    let renderer = pollster::block_on(Renderer::new(window.clone(), size.width, size.height, scale as f32))
+      .context("initialize AcmeUI wgpu renderer")?;
     window.set_visible(true);
     window.request_redraw();
+    if maybe_scale.is_some() {
+      log::info!(
+        "Stage diagnostic window {}x{} render_scale={scale:.2} os_scale={:.2}",
+        size.width,
+        size.height,
+        window.scale_factor()
+      );
+    }
     Ok(Self {
       access,
       window,
@@ -240,6 +323,8 @@ impl LiveWindow {
       modifiers: ModifiersState::empty(),
       maybe_drag_press: None,
       ime_allowed: false,
+      maybe_scale,
+      maybe_previous_present: None,
     })
   }
 
@@ -266,7 +351,7 @@ impl LiveWindow {
         return Ok(());
       },
       WindowEvent::CursorMoved { position, .. } => {
-        let point = position.to_logical::<f32>(self.window.scale_factor());
+        let point = position.to_logical::<f32>(self.scale());
         self.pointer = Point::new(point.x, point.y);
         let cursor = if let Some(edge) = self.resize_edge() {
           resize_cursor(edge)
@@ -283,6 +368,14 @@ impl LiveWindow {
       },
       WindowEvent::CursorLeft { .. } => {
         app.pointer_leave();
+        None
+      },
+      WindowEvent::DroppedFile(path) if app.can_drop_stage_file() => {
+        if let Some(at) = self.drop_point() {
+          app.drop_stage_file(path, at);
+        } else {
+          app.notify_error("Could not locate the file drop. Use Import GLB to choose the model.".into());
+        }
         None
       },
       WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
@@ -355,7 +448,7 @@ impl LiveWindow {
       return Ok(());
     }
     let started = Instant::now();
-    let scale = self.window.scale_factor();
+    let scale = self.scale();
     let logical = size.to_logical::<f32>(scale);
     app.set_maximized(self.window.is_maximized());
     let mut frame = app.frame(logical.width, logical.height, scale as f32)?;
@@ -375,6 +468,14 @@ impl LiveWindow {
     );
     match rendered {
       SurfaceAction::Rendered => {
+        let now = Instant::now();
+        if let Some(last) = self.maybe_previous_present.replace(now) {
+          log::debug!(
+            "ArtCraft presentation spacing_ms={:.3}",
+            now.duration_since(last).as_secs_f64() * 1000.0
+          );
+        }
+        app.frame_presented();
         if (screenshot.is_some() || access_dump.is_some()) && app.screenshot_ready()? {
           if let Some(path) = screenshot.take() {
             diagnostics::write_png(&path, size.width, size.height, scale as f32, &frame.scene)?;
@@ -407,9 +508,10 @@ impl LiveWindow {
     }
     if editing {
       let point = app.caret();
+      let scale = self.scale();
       self.window.set_ime_cursor_area(
-        LogicalPosition::new(point.x.get(), point.y.get()),
-        LogicalSize::new(t::LINE_W, t::BODY_SIZE * t::LINE_HEIGHT),
+        LogicalPosition::new(point.x.get(), point.y.get()).to_physical::<i32>(scale),
+        LogicalSize::new(t::LINE_W, t::BODY_SIZE * t::LINE_HEIGHT).to_physical::<u32>(scale),
       );
     }
   }
@@ -491,6 +593,20 @@ impl LiveWindow {
           },
         }
       },
+      Effect::StageDialog(action) => {
+        let dialog = rfd::FileDialog::new().set_parent(self.window.as_ref());
+        let path = match action {
+          StageDialog::Import => dialog.add_filter("Binary glTF model", &["glb"]).pick_file(),
+          StageDialog::OpenProject => dialog.add_filter("Stage project", &["json"]).pick_file(),
+          StageDialog::SaveProject => dialog
+            .add_filter("Stage project", &["json"])
+            .set_file_name(app.stage_project_name().unwrap_or("Untitled.stage.json"))
+            .save_file(),
+        };
+        if let Some(path) = path {
+          app.stage_dialog_result(action, path);
+        }
+      },
     }
   }
 
@@ -521,14 +637,26 @@ impl LiveWindow {
 
   fn resize(&mut self) {
     let size = self.window.inner_size();
-    self.renderer.resize(size.width, size.height, self.window.scale_factor() as f32);
+    self.renderer.resize(size.width, size.height, self.scale() as f32);
+  }
+
+  fn scale(&self) -> f64 {
+    self.maybe_scale.unwrap_or_else(|| self.window.scale_factor())
+  }
+
+  fn drop_point(&self) -> Option<Point<Logical>> {
+    let origin = self.window.inner_position().ok()?;
+    let (x, y) = screen_pointer(&self.window)?;
+    let point =
+      PhysicalPosition::new(x - f64::from(origin.x), y - f64::from(origin.y)).to_logical::<f32>(self.scale());
+    Some(Point::new(point.x, point.y))
   }
 
   fn resize_edge(&self) -> Option<ResizeDirection> {
     if self.window.is_maximized() {
       return None;
     }
-    let size = self.window.inner_size().to_logical::<f32>(self.window.scale_factor());
+    let size = self.window.inner_size().to_logical::<f32>(self.scale());
     let x = self.pointer.x.get();
     let y = self.pointer.y.get();
     let horizontal = if x < t::EDGE_GRIP {

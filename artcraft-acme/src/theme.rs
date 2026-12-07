@@ -88,6 +88,7 @@ pub(crate) const CORNER_MARK: f32 = 9.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 pub(crate) const TEXT_SIZE: f32 = 16.0;
 pub(crate) const HUD_SIZE: f32 = 11.0;
+pub(crate) const STAGE_HINT_SIZE: f32 = 13.0;
 pub(crate) const DISPLAY_SIZE: f32 = 46.0;
 pub(crate) const LINE_HEIGHT: f32 = 1.34;
 pub(crate) const ACCOUNT_WIDTH: f32 = 196.0;

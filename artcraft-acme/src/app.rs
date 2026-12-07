@@ -25,7 +25,7 @@ use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
 use crate::server_tools::{self, Tool};
 use crate::shell::{Action, Page, Shell};
-use crate::stage::{Field, Stage, StageAction, StageButton};
+use crate::stage::{Field, Stage, StageAction, StageButton, StageDialog};
 use crate::theme as t;
 use crate::ui::Toast;
 use crate::ui::icons::Icons;
@@ -96,6 +96,7 @@ pub(crate) enum Effect {
   SaveToolOutput { tool: Tool, key: String, filename: String },
   LocalDialog(LocalDialog),
   PaintDialog(PaintDialog),
+  StageDialog(StageDialog),
 }
 
 pub(crate) struct Frame {
@@ -314,7 +315,16 @@ impl App {
 
   pub fn advance(&mut self, now: Instant) {
     self.workspace.frame(self.page, now);
+    let stage_scene = self.stage.scene_generation();
     self.stage.poll();
+    if stage_scene != self.stage.scene_generation() {
+      self.maybe_stage_edit = None;
+      self.maybe_selecting = None;
+      self.number.preedit.clear();
+      if self.page == Page::Stage && self.maybe_overlay.is_none() {
+        self.maybe_focus_request = Some(Action::Stage(StageAction::Viewport));
+      }
+    }
     self.local_media.frame(
       self
         .page
@@ -368,6 +378,12 @@ impl App {
     }
   }
 
+  pub fn frame_presented(&mut self) {
+    if self.page == Page::Stage {
+      self.stage.frame_presented();
+    }
+  }
+
   pub fn request_close(&mut self) {
     self.finish_stage_edit();
     self.stage.cancel_gesture();
@@ -375,13 +391,47 @@ impl App {
     self.maybe_scrubbing = None;
     self.maybe_painting = None;
     self.paint.finish_stroke();
-    if self.local_media.still_working() || self.paint.still_working() {
-      self.maybe_toast = Some(Toast { text: "Finishing local work before closing…".into(), error: false });
+    if self.local_media.still_working() || self.paint.still_working() || self.stage.project_busy() {
+      self.maybe_toast = Some(Toast {
+        text: "Finishing local work before closing…".into(),
+        error: false,
+      });
     }
   }
 
   pub fn can_close(&self) -> bool {
-    self.closing && !self.local_media.still_working() && !self.paint.still_working()
+    self.closing && !self.local_media.still_working() && !self.paint.still_working() && !self.stage.project_busy()
+  }
+
+  pub fn open_stage_project(&mut self, path: PathBuf) {
+    self.stage.open_project(path);
+  }
+
+  pub fn stage_project_name(&self) -> Option<&str> {
+    self.stage.project_name()
+  }
+
+  pub fn stage_dialog_result(&mut self, dialog: StageDialog, path: PathBuf) {
+    match dialog {
+      StageDialog::Import => {
+        self.stage.import_glb(path, None);
+      },
+      StageDialog::OpenProject => self.stage.open_project(path),
+      StageDialog::SaveProject => self.stage.save_project(path),
+    }
+  }
+
+  pub fn can_drop_stage_file(&self) -> bool {
+    self.page == Page::Stage && self.maybe_overlay.is_none() && !self.closing
+  }
+
+  pub fn drop_stage_file(&mut self, path: PathBuf, at: Point<Logical>) {
+    if self.can_drop_stage_file() {
+      self.finish_stage_edit();
+      if self.stage.import_glb(path, Some(at)) {
+        self.focus_action(&Action::Stage(StageAction::Viewport));
+      }
+    }
   }
 
   pub fn open_paint_image(&mut self, path: PathBuf) {
@@ -625,6 +675,21 @@ impl App {
     } else {
       modifiers.control_key()
     };
+    if self.page == Page::Stage
+      && self.maybe_overlay.is_none()
+      && shortcut
+      && !repeat
+      && let Key::Character(letter) = &key
+    {
+      let action = match letter.to_ascii_lowercase().as_str() {
+        "o" => Some(StageAction::OpenProject),
+        "s" => Some(StageAction::SaveProject),
+        _ => None,
+      };
+      if let Some(action) = action {
+        return self.dispatch(Action::Stage(action));
+      }
+    }
     match key {
       Key::Named(NamedKey::Tab) => {
         self.finish_stage_edit();
@@ -1091,8 +1156,19 @@ impl App {
       },
       Action::Resource(resource) => return Some(Effect::OpenUrl(resource.url().into())),
       Action::OpenWebTool(page) => return Some(Effect::OpenUrl(page.web_url().into())),
-      Action::Stage(action) if self.page == Page::Stage && self.maybe_overlay.is_none() => {
-        self.stage.activate(action)
+      Action::Stage(action) if self.page == Page::Stage && self.maybe_overlay.is_none() => match action {
+        StageAction::ImportGlb => return Some(Effect::StageDialog(StageDialog::Import)),
+        StageAction::OpenProject if !self.stage.project_busy() => {
+          return Some(Effect::StageDialog(StageDialog::OpenProject));
+        },
+        StageAction::SaveProject if !self.stage.project_busy() => {
+          return Some(Effect::StageDialog(StageDialog::SaveProject));
+        },
+        StageAction::RetryAsset(id) => {
+          self.stage.activate(StageAction::RetryAsset(id.clone()));
+          self.maybe_focus_request = Some(Action::Stage(StageAction::Select(id)));
+        },
+        action => self.stage.activate(action),
       },
       Action::Stage(_) => {},
       Action::Minimize => return Some(Effect::Minimize),

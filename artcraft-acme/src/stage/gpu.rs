@@ -1,6 +1,7 @@
 //! Offscreen Stage rendering on the viewport worker. Colors cross the worker
 //! boundary as sRGB RGBA, with lighting and blending in linear color on the GPU.
 
+mod assets;
 mod mesh;
 mod resources;
 
@@ -10,8 +11,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use artcraft_stage::PrimitiveKind;
+use artcraft_stage::asset::DecodedAsset;
 use bytemuck::{Pod, Zeroable};
 
+use assets::{AssetFrame, AssetRenderer};
 use mesh::{Mesh, MeshInstance, SHAPES};
 use resources::{Pipelines, Targets};
 
@@ -24,7 +27,7 @@ const OVERLAY_LAYOUT: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBuff
   attributes: &OVERLAY_ATTRIBUTES,
 }];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RenderInput {
   pub width: u32,
   pub height: u32,
@@ -32,6 +35,7 @@ pub struct RenderInput {
   pub view_projection: [[f32; 4]; 4],
   pub eye: [f32; 3],
   pub objects: Vec<RenderObject>,
+  pub assets: Vec<RenderAsset>,
   pub overlays: Vec<OverlayVertex>,
   pub palette: ViewportPalette,
 }
@@ -42,6 +46,17 @@ pub struct RenderObject {
   pub matrix: [[f32; 4]; 4],
   pub color: [f32; 4],
   pub selected: bool,
+}
+
+#[derive(Clone)]
+pub struct RenderAsset {
+  /// The host assigns a new key each time it decodes an asset.
+  pub key: u64,
+  pub asset: Arc<DecodedAsset>,
+  pub matrix: [[f32; 4]; 4],
+  pub selected: bool,
+  pub maybe_color: Option<[f32; 4]>,
+  pub maybe_metallic: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -67,6 +82,13 @@ pub struct Pixels {
   /// Submit-to-unmap elapsed time, including the draws before the pixel copy.
   pub readback: Duration,
   pub elapsed: Duration,
+  pub asset_issues: Vec<AssetRenderIssue>,
+  pub asset_issue_count: usize,
+}
+
+pub struct AssetRenderIssue {
+  pub key: u64,
+  pub message: String,
 }
 
 pub struct Renderer {
@@ -83,6 +105,7 @@ pub struct Renderer {
   overlay_vertices: Vec<OverlayVertex>,
   overlay_buffer: VertexUpload,
   maybe_targets: Option<Targets>,
+  maybe_asset_renderer: Option<AssetRenderer>,
 }
 
 #[repr(C)]
@@ -179,6 +202,7 @@ impl Renderer {
       overlay_vertices: Vec::new(),
       overlay_buffer,
       maybe_targets: None,
+      maybe_asset_renderer: None,
     };
     renderer.check_gpu()?;
     let info = adapter.get_info();
@@ -195,6 +219,14 @@ impl Renderer {
     }
     let ranges = self.prepare_objects(&input.objects)?;
     let overlay_count = self.prepare_overlay(&input.overlays)?;
+    if !input.assets.is_empty() && self.maybe_asset_renderer.is_none() {
+      self.maybe_asset_renderer =
+        Some(AssetRenderer::new(&self.device, &self.queue, &self.pipelines.scene_layout, self.samples)?);
+    }
+    let asset_frame = match &mut self.maybe_asset_renderer {
+      Some(renderer) => renderer.prepare(&self.device, &self.queue, &input.assets)?,
+      None => AssetFrame::default(),
+    };
     if self
       .maybe_targets
       .as_ref()
@@ -217,7 +249,7 @@ impl Renderer {
     };
     self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     self.check_gpu()?;
-    let command_buffer = self.encode(targets, input.palette.background, &ranges, overlay_count);
+    let command_buffer = self.encode(targets, input.palette.background, &ranges, &asset_frame, overlay_count);
     self.check_gpu()?;
     let readback_start = Instant::now();
     let submission = self.queue.submit([command_buffer]);
@@ -230,6 +262,8 @@ impl Renderer {
       bytes,
       readback: readback_start.elapsed(),
       elapsed: start.elapsed(),
+      asset_issues: asset_frame.issues,
+      asset_issue_count: asset_frame.issue_count,
     })
   }
 
@@ -276,6 +310,7 @@ impl Renderer {
     targets: &Targets,
     background: [f32; 4],
     ranges: &[DrawRange; SHAPES.len()],
+    assets: &AssetFrame,
     overlay_count: u32,
   ) -> wgpu::CommandBuffer {
     let [r, g, b, a] = linear_color(background).map(f64::from);
@@ -295,6 +330,9 @@ impl Renderer {
       for (mesh, range) in self.meshes.iter().zip(ranges) {
         mesh.draw(&mut pass, range.all.clone());
       }
+      if let Some(renderer) = &self.maybe_asset_renderer {
+        renderer.draw(&mut pass, assets, false);
+      }
     }
     {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -307,7 +345,7 @@ impl Renderer {
       pass.set_bind_group(0, &self.scene_group, &[]);
       pass.draw(0..6, 0..1);
     }
-    let has_selection = ranges.iter().any(|range| !range.selected.is_empty());
+    let has_selection = ranges.iter().any(|range| !range.selected.is_empty()) || assets.has_selection();
     if has_selection {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Stage visible selection mask"),
@@ -320,6 +358,9 @@ impl Renderer {
       pass.set_vertex_buffer(1, self.instance_buffer.buffer.slice(..));
       for (mesh, range) in self.meshes.iter().zip(ranges) {
         mesh.draw(&mut pass, range.selected.clone());
+      }
+      if let Some(renderer) = &self.maybe_asset_renderer {
+        renderer.draw(&mut pass, assets, true);
       }
       drop(pass);
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
