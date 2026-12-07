@@ -687,13 +687,18 @@ dependencies = [
  "acme-ui",
  "anyhow",
  "arboard",
+ "artcraft_core",
+ "chrono",
  "cosmic-text",
  "env_logger",
  "log",
  "open",
  "png 0.18.1",
  "pollster",
+ "rfd",
+ "serde_json",
  "unicode-segmentation",
+ "url",
  "winit",
 ]
 
