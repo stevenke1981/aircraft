@@ -9,6 +9,7 @@ mod mock;
 mod overlay;
 mod prompt_box;
 mod render;
+mod server_tools;
 mod shell;
 mod theme;
 mod ui;

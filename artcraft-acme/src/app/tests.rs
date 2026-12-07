@@ -8,6 +8,34 @@ use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
 use crate::view_model::Media;
 
 #[test]
+fn server_tools_fit_at_minimum_size_and_unavailable_tools_cannot_submit() {
+  let mut app = App::new(Workspace::mock(), Page::ToolIndex).unwrap();
+  for tool in Tool::ALL {
+    let frame = minimum_frame(&mut app);
+    let id = app
+      .controls
+      .id(&Action::Navigate(Page::Server(tool)))
+      .unwrap_or_else(|| panic!("tool missing: {tool:?}"));
+    assert!(frame.access.nodes.iter().any(|(node, _)| *node == to_access_id(id)));
+    app.dispatch(Action::Navigate(Page::Server(tool)));
+    let _ = minimum_frame(&mut app);
+    for region in app.controls.hit.to_flat_entries() {
+      let bounds = region.bounds;
+      assert!(
+        bounds.origin.x.get() + bounds.size.width.get() <= t::WINDOW_MIN_WIDTH + t::LINE_W,
+        "{tool:?} {bounds:?}"
+      );
+      assert!(
+        bounds.origin.y.get() + bounds.size.height.get() <= t::WINDOW_MIN_HEIGHT + t::LINE_W,
+        "{tool:?} {bounds:?}"
+      );
+    }
+    assert!(app.controls.id(&Action::ToolSubmit(tool)).is_none());
+    app.dispatch(Action::Navigate(Page::ToolIndex));
+  }
+}
+
+#[test]
 fn keyboard_picker_binds_selection_and_returns_focus_to_same_trigger() {
   let mut app = image_app();
   minimum_frame(&mut app);

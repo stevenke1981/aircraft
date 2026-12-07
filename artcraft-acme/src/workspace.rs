@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use acme_core::{ImageKey, Rgba8Image};
 use artcraft_core::backend::media_cache::{Lookup, MediaCache};
+use artcraft_core::backend::tools::{FailedRequest, ToolEvent};
 use artcraft_core::backend::wire::{Job, MediaFile, SessionUser};
 use artcraft_core::backend::{Backend, Event, Modality};
 use artcraft_core::feed::store::{FeedNotice, FeedStore};
@@ -17,8 +18,10 @@ use url::Url;
 
 use crate::catalog::{CatalogModel, CatalogStatus, Generation};
 use crate::mock::{self, MockViewModel};
+use crate::server_tools::{self, Completed, ServerTools, Setting, Tool};
+use crate::server_tools::view::{JobCard, Panel};
 use crate::shell::Page;
-use crate::ui::Toast;
+use crate::ui::{Node, Toast};
 use crate::view_model::{CreationViewModel, Media};
 
 #[cfg(test)]
@@ -33,6 +36,9 @@ const FIRST_MEDIA_IMAGE_ID: u64 = 1 << 61;
 pub(crate) struct Workspace {
   models: Models,
   maybe_connection: Option<Connection>,
+  tools: ServerTools,
+  assets_3d: HashMap<String, &'static str>,
+  asset_covers: HashMap<String, String>,
   pub account: Account,
   pub maybe_credits: Option<u64>,
   pub login: LoginStatus,
@@ -142,17 +148,21 @@ enum Request {
   Prompt(String),
   Delete(String),
   Download(String, PathBuf),
+  Tool(server_tools::Request),
 }
 
 impl Workspace {
   pub fn online(repaint: RepaintHandle) -> Self {
-    let backend = Backend::new(repaint.clone());
+    let mut backend = Backend::new(repaint.clone());
+    backend.enable_tool_failures();
+    let fal_connected = backend.accounts().fal_key_hint().is_some();
     let cache = MediaCache::new(backend.runtime(), backend.http(), repaint);
     let mut state = Self::new(
       Models::Live(Box::default()),
       Some(Connection { backend, cache, next_texture: FIRST_MEDIA_IMAGE_ID }),
       Account::Checking,
     );
+    state.tools.fal_connected = fal_connected;
     state.send(Request::RefreshSession);
     for media in Media::ALL {
       state.send(Request::Models(media));
@@ -162,6 +172,7 @@ impl Workspace {
 
   pub fn mock() -> Self {
     let mut workspace = Self::new(Models::Mock(Box::new(MockViewModel::new())), None, Account::SignedOut);
+    workspace.tools.mock(Instant::now(), &mut workspace.next_request);
     workspace.gallery_mut(GalleryId::Library).store.items = mock::library();
     let (pending, failed) = mock::jobs();
     let store = &mut workspace.gallery_mut(GalleryId::Create(Media::Image)).store;
@@ -244,14 +255,120 @@ impl Workspace {
     self.can_read_media().then_some(self.gallery(id))?.store.find(token)
   }
 
+  pub fn asset_kind(&self, token: &str) -> Option<&'static str> {
+    self.assets_3d.get(token).copied()
+  }
+
+  pub fn tool_view(&mut self, tool: Tool, width: f32, height: f32) -> Node {
+    let data = self.tools.panel(tool, matches!(self.account, Account::SignedIn(_)), self.is_mock());
+    let mocking = self.is_mock();
+    let jobs = self
+      .tools
+      .cards(tool)
+      .into_iter()
+      .map(|card| JobCard {
+        thumbnail: if mocking {
+          self
+            .tools
+            .output(tool, &card.key)
+            .and_then(|file| self.gallery(GalleryId::Library).store.find(&file.token))
+            .and_then(mock::thumbnail)
+            .map(Thumbnail::Ready)
+        } else {
+          card.image.as_deref().map(|url| self.thumbnail_url(Some(url)))
+        },
+        token: card.key,
+        label: card.title,
+        status: card.status,
+        can_open: card.available,
+        can_download: card.available && self.maybe_downloading.is_none(),
+      })
+      .collect();
+    server_tools::view::view(
+      tool,
+      Panel {
+        primary: &data.primary,
+        reference: &data.reference,
+        prompt: self.tools.prompt(tool),
+        prompt_supported: self.tools.prompt_supported(tool),
+        submit: &data.submit,
+        can_submit: data.can_submit,
+        can_upload: data.can_upload,
+        settings: data.settings,
+        notice: data.notice.as_deref(),
+        jobs,
+      },
+      width,
+      height,
+    )
+  }
+
+  pub fn tool_prompt(&self, tool: Tool) -> &str {
+    self.tools.prompt(tool)
+  }
+
+  pub fn set_tool_prompt(&mut self, tool: Tool, text: String) {
+    self.tools.set_prompt(tool, text);
+  }
+
+  pub fn tool_upload_limit(&self, tool: Tool) -> usize {
+    self.tools.max_inputs(tool)
+  }
+
+  pub fn tool_select_files(&mut self, tool: Tool, secondary: bool, paths: Vec<PathBuf>) {
+    let mocking = self.is_mock();
+    if !self.can_read_media() {
+      return;
+    }
+    let requests = self.tools.choose_files(tool, secondary, paths, mocking, &mut self.next_request);
+    self.tool_requests(requests);
+  }
+
+  pub fn tool_setting(&mut self, tool: Tool, setting: Setting) {
+    if let Some(connection) = &self.maybe_connection {
+      self.tools.fal_connected = connection.backend.accounts().fal_key_hint().is_some();
+    }
+    self.tools.settings(tool, setting);
+  }
+
+  pub fn tool_submit(&mut self, tool: Tool, now: Instant) {
+    if matches!(self.account, Account::SignedIn(_))
+      && let Some(request) = self.tools.submit(tool, now, &mut self.next_request)
+    {
+      self.tool_requests([request]);
+    }
+  }
+
+  pub fn tool_output(&self, tool: Tool, key: &str) -> Option<&MediaFile> {
+    self.tools.output(tool, key).filter(|file| is_http_url(&file.media_links.cdn_url))
+  }
+
+  pub fn save_tool_output(&mut self, tool: Tool, key: &str, path: PathBuf) {
+    if self.maybe_downloading.is_none()
+      && let Some(output) = self.tool_output(tool, key)
+    {
+      let url = output.media_links.cdn_url.clone();
+      self.maybe_downloading = Some(path.clone());
+      self.send(Request::Download(url, path));
+    }
+  }
+
   pub fn thumbnail(&mut self, item: &FeedItem) -> Thumbnail {
     if self.is_mock() {
       return mock::thumbnail(item).map_or(Thumbnail::Unavailable, Thumbnail::Ready);
+    }
+    if self.asset_kind(&item.token).is_some() {
+      let cover = self.asset_covers.get(&item.token).cloned();
+      return self.thumbnail_url(cover.as_deref());
     }
     let maybe_url = item
       .thumbnail
       .as_deref()
       .or_else(|| (item.kind == MediaKind::Image).then_some(item.full_url.as_str()));
+    self.thumbnail_url(maybe_url)
+  }
+
+  pub fn thumbnail_url(&mut self, maybe_url: Option<&str>) -> Thumbnail {
     let Some(url) = maybe_url.filter(|url| is_http_url(url)) else {
       return Thumbnail::Unavailable;
     };
@@ -268,7 +385,23 @@ impl Workspace {
   /// Runs on the UI thread before layout. Async API and image decoding live in core.
   pub fn frame(&mut self, page: Page, now: Instant) {
     let events = self.maybe_connection.as_ref().map_or_else(Vec::new, |connection| connection.backend.drain());
+    let mut provider_results = Vec::new();
     for event in events {
+      // The worker can complete a direct fal job before the UI drains its submit reply.
+      if matches!(event, Event::ProviderJobFinished { .. } | Event::ProviderJobFailed { .. }) {
+        provider_results.push(event);
+      } else {
+        self.apply_event(event, now);
+      }
+    }
+    let tool_events = self
+      .maybe_connection
+      .as_ref()
+      .map_or_else(Vec::new, |connection| connection.backend.drain_tool_events());
+    for event in tool_events {
+      self.apply_tool_event(event, now);
+    }
+    for event in provider_results {
       self.apply_event(event, now);
     }
     if let Some(connection) = &mut self.maybe_connection {
@@ -280,6 +413,15 @@ impl Workspace {
       });
     }
     self.expire_requests(now);
+    if !self.is_mock() {
+      let tool = match page {
+        Page::Server(tool) => Some(tool),
+        _ => None,
+      };
+      let requests =
+        self.tools.frame(tool, matches!(self.account, Account::SignedIn(_)), now, &mut self.next_request);
+      self.tool_requests(requests);
+    }
     if !matches!(self.account, Account::SignedIn(_)) {
       return;
     }
@@ -472,6 +614,9 @@ impl Workspace {
     Self {
       models,
       maybe_connection,
+      tools: ServerTools::new(),
+      assets_3d: HashMap::new(),
+      asset_covers: HashMap::new(),
       account,
       maybe_credits: None,
       login: LoginStatus::Idle,
@@ -531,7 +676,22 @@ impl Workspace {
         self.notify(message, true);
         self.flush_job_baseline(media, now);
       },
-      Event::Jobs(jobs) if self.can_read_media() => self.apply_jobs(jobs, now),
+      Event::Uploaded { ref_id, result } => {
+        self.tools.uploaded(ref_id, result);
+      },
+      Event::Jobs(jobs) if self.can_read_media() => {
+        let tool_requests = self.tools.poll_jobs(&jobs, now);
+        self.tool_requests(tool_requests);
+        self.apply_jobs(jobs, now);
+      },
+      Event::ProviderJobFinished { job_id, batch_token } => {
+        if let Some(request) = self.tools.fal_finished(job_id, batch_token, now) {
+          self.tool_requests([request]);
+        }
+      },
+      Event::ProviderJobFailed { job_id, reason } => {
+        self.tools.fal_failed(&job_id, reason);
+      },
       Event::LibraryPage { key, page, items, total_pages } => self.apply_page(&key, page, &items, total_pages),
       Event::LibraryFailed { key, message } => {
         if let Some(gallery) = self.galleries.iter_mut().find(|gallery| gallery.request_matches(&key)) {
@@ -543,6 +703,9 @@ impl Workspace {
         }
       },
       Event::Batch { job_token, items } => {
+        if let Some(done) = self.tools.batch(&job_token, &items) {
+          self.tool_completed(done);
+        }
         if let Some((media, _)) = self.batches.remove(&job_token) {
           let visible: Vec<_> = items.into_iter().filter(|item| !self.deleted.contains(&item.token)).collect();
           self.gallery_mut(GalleryId::Create(media)).store.apply_batch(media.into(), &visible);
@@ -565,15 +728,7 @@ impl Workspace {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
         self.notify(format!("Downloaded {name}"), false);
       },
-      Event::Toast { error, message } => {
-        if error && message.starts_with("Couldn't delete:") {
-          self.maybe_deleting = None;
-        }
-        if error && message.starts_with("File download failed:") {
-          self.maybe_downloading = None;
-        }
-        self.notify(message, error);
-      },
+      Event::Toast { error, message } => self.notify(message, error),
       Event::ProviderSetupNeeded(_) => self.notify("Direct provider setup is unavailable in this app.", true),
       _ => {},
     }
@@ -585,6 +740,9 @@ impl Workspace {
       _ => None,
     };
     if previous != maybe_user.as_ref().map(|user| user.username.as_str()) {
+      self.tools.reset_session();
+      self.assets_3d.clear();
+      self.asset_covers.clear();
       self.galleries = array::from_fn(|_| Gallery::default());
       self.quotes = array::from_fn(|_| None);
       self.submitting = [false; 3];
@@ -600,6 +758,11 @@ impl Workspace {
       self.maybe_jobs_error = None;
     }
     if let Some(user) = maybe_user {
+      if !matches!(self.account, Account::SignedIn(_))
+        && let Some(connection) = &self.maybe_connection
+      {
+        self.tools.restore_fal(connection.backend.provider_jobs(), now, &mut self.next_request);
+      }
       self.account = Account::SignedIn(user);
       self.login = LoginStatus::Idle;
       self.maybe_job_poll = Some(now);
@@ -610,6 +773,67 @@ impl Workspace {
         self.login = LoginStatus::Failed("Sign-in did not return an account.".into());
       }
     }
+  }
+
+  fn apply_tool_event(&mut self, event: ToolEvent, now: Instant) {
+    if let ToolEvent::Failed { request, message } = event {
+      self.apply_request_failure(request, message, now);
+      return;
+    }
+    let (requests, completed) = self.tools.tool_event(event, now, &mut self.next_request);
+    self.tool_requests(requests);
+    if let Some(done) = completed {
+      self.tool_completed(done);
+    }
+  }
+
+  fn apply_request_failure(&mut self, request: FailedRequest, message: String, now: Instant) {
+    match request {
+      FailedRequest::Poll if self.jobs_pending => {
+        self.maybe_jobs_error = Some("Job status could not be refreshed. Retrying…");
+        self.jobs_pending = false;
+        self.maybe_job_poll = Some(now + JOB_POLL);
+        self.notify(message, true);
+      },
+      FailedRequest::Batch(token) => {
+        if self.batches.remove(&token).is_some() || self.tools.fal_failed(&token, message.clone()) {
+          self.notify(message, true);
+        }
+      },
+      FailedRequest::Prompt(token) => {
+        if let Some(status) = self.prompts.get_mut(&token) {
+          *status = PromptStatus::Unavailable;
+          self.notify(message, true);
+        }
+      },
+      FailedRequest::Delete(token) if self.maybe_deleting.as_ref().is_some_and(|(pending, _)| pending == &token) => {
+        self.maybe_deleting = None;
+        self.notify(message, true);
+      },
+      FailedRequest::Download(path) if self.maybe_downloading.as_ref() == Some(&path) => {
+        self.maybe_downloading = None;
+        self.notify(message, true);
+      },
+      _ => {},
+    }
+  }
+
+  fn tool_completed(&mut self, done: Completed) {
+    if self.deleted.contains(&done.file.token) {
+      return;
+    }
+    let kind = match done.file.media_class.as_deref() {
+      Some("video") => MediaKind::Video,
+      _ => MediaKind::Image,
+    };
+    if let Some(label) = asset_label(&done.file) {
+      self.assets_3d.insert(done.file.token.clone(), label);
+      if let Some(cover) = done.cover {
+        self.asset_covers.insert(done.file.token.clone(), cover);
+      }
+    }
+    self.gallery_mut(GalleryId::Library).store.apply_batch(kind, std::slice::from_ref(&done.file));
+    self.notify(format!("{} result is ready.", done.tool.label()), false);
   }
 
   fn apply_jobs(&mut self, jobs: Vec<Job>, now: Instant) {
@@ -678,6 +902,11 @@ impl Workspace {
       return;
     };
     let visible: Vec<_> = items.iter().filter(|item| !self.deleted.contains(&item.token)).cloned().collect();
+    if id == GalleryId::Library && self.gallery(id).maybe_request.as_ref().is_some_and(|r| r.page == page) {
+      self
+        .assets_3d
+        .extend(visible.iter().filter_map(|file| Some((file.token.clone(), asset_label(file)?))));
+    }
     let gallery = self.gallery_mut(id);
     let Some(request) = gallery.maybe_request.as_ref().filter(|request| request.page == page) else {
       return;
@@ -717,6 +946,9 @@ impl Workspace {
 
   fn remove_media(&mut self, token: &str) {
     self.deleted.insert(token.to_owned());
+    self.assets_3d.remove(token);
+    self.asset_covers.remove(token);
+    self.tools.delete(token);
     for gallery in &mut self.galleries {
       gallery.store.remove_item(token);
     }
@@ -769,6 +1001,20 @@ impl Workspace {
       Request::Prompt(token) => backend.load_prompt(token),
       Request::Delete(token) => backend.delete_media(token),
       Request::Download(url, path) => backend.save_url(url, path),
+      Request::Tool(request) => match request {
+        server_tools::Request::Upload(id, kind, path) => backend.upload_file(id, kind, path),
+        server_tools::Request::Models(kind) => backend.load_asset_models(kind),
+        server_tools::Request::Estimate(id, request) => backend.estimate_tool(id, request),
+        server_tools::Request::Submit(id, request) => backend.submit_tool(id, request),
+        server_tools::Request::Asset(id, token) => backend.load_tool_asset(id, token),
+        server_tools::Request::Batch(id, batch) => backend.load_batch(id, batch),
+      },
+    }
+  }
+
+  fn tool_requests(&mut self, requests: impl IntoIterator<Item = server_tools::Request>) {
+    for request in requests {
+      self.send(Request::Tool(request));
     }
   }
 }
@@ -820,8 +1066,18 @@ impl GalleryId {
       Self::Create(Media::Image) => "image",
       Self::Create(Media::Video) => "video",
       Self::Create(Media::Audio) => "audio",
-      Self::Library => "image,video,audio",
+      Self::Library => "image,video,audio,mesh,splat,dimensional",
     }
+  }
+}
+
+fn asset_label(file: &MediaFile) -> Option<&'static str> {
+  match file.media_class.as_deref() {
+    Some("mesh") => Some("3D object"),
+    Some("splat") => Some("3D world"),
+    Some("dimensional") if matches!(file.media_type.as_str(), "spz" | "ply" | "splat") => Some("3D world"),
+    Some("dimensional") => Some("3D object"),
+    _ => None,
   }
 }
 

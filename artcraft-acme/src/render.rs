@@ -147,7 +147,11 @@ impl Draw<'_> {
             theme_color(if focused { t::ACCENT_INK } else { t::CONTROL_EDGE }),
           );
           let field = inset(rect, t::MD, t::SM);
-          if input.message == Some(Action::EditPassword) {
+          if input.disabled
+            && let Some(placeholder) = &input.placeholder
+          {
+            self.text.paint(painter, key, field, placeholder, TextStyle::body(t::MUTED), self.scale)?;
+          } else if input.message == Some(Action::EditPassword) {
             self.password.paint(painter, field, focused);
           } else {
             let editor = if input.message == Some(Action::EditUsername) {

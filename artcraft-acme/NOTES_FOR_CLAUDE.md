@@ -48,3 +48,12 @@ cargo run -p artcraft_acme
 - `Backend::poll_jobs`、`load_batch`、`load_prompt` 的錯誤目前只記錄到核心 log，介面以等待期限呈現失敗。若要立即顯示伺服器原因，可在核心提供具型別的失敗事件，連同輪詢或檔案請求識別值回傳。
 - 刪除與下載收到現有的成功事件或錯誤通知後解除進行狀態。若要把多筆操作各自追蹤，核心錯誤事件需帶上媒體 token 或目的路徑。
 - 本地提交位於 `feat/acmeui-native`，未推送。此次測試開啟的 Windows 視窗均已正常關閉。
+
+## Phase 3a · 伺服器工具
+
+- 接通 Remove Background（ArtCraft、已連接的 fal BYO）、Background Change（Beeble SwitchX）、Image Angles、3D Object 與 ArtCraft 託管的 World Labs 3D World。需要估價的工具在按鈕顯示核心回傳點數。工具依工作 token 輪詢並顯示進度、錯誤及結果。Library 可辨識、開啟與下載 3D 檔案。
+- 新增獨立的核心工具事件與具識別值的失敗事件。既有 native 繼續使用原本的事件型別與錯誤行為。
+- 兩個 Watermark Remover 均有可到達的頁面。原版僅模擬成功，repo 沒有送件、計價或取結果的契約，桌面明示服務不可用。Beeble 於正式伺服器的可用性仍需實際帳戶驗證。World 使用現行桌面已啟用的 ArtCraft 託管路徑。
+- `PASS` 三套件建置、測試與 `clippy --all-targets --no-deps`。Acme 19、core 47、native 28 項測試通過，native 原有 1 項忽略。[建置](target/phase3-qa/3a-build.log)、[測試](target/phase3-qa/3a-tests.log)、[Clippy](target/phase3-qa/3a-clippy.log)
+- `PASS` 獨立視覺 90/100，六項均達 4/5。Windows 960×640 邏輯像素、150% DPI 以 Enter 切換角度後焦點留在同一個設定鍵。最小視窗顯示最近兩筆工作，大畫面可見縮圖與三種樣本狀態。四個暖畫面樣本的 p95 為 307.32 ms，包含調整視窗尺寸，僅供後續量測比較。[Windows](target/phase3-qa/3a-windows-min.png)、[樣本狀態](target/phase3-qa/3a-image-angles.png)、[工具索引](target/phase3-qa/3a-tools.png)
+- `NOT_RUN` 正式登入、付費工具與遠端檔案操作。Phase 2 的 scratch 目錄已由使用者清理。

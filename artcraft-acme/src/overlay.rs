@@ -195,8 +195,11 @@ fn lightbox(workspace: &mut Workspace, id: GalleryId, token: &str, width: f32, h
   let preview_width = inner - t::LIGHTBOX_INFO_WIDTH - t::LG;
   let preview_height = (height * 0.48).clamp(t::LIGHTBOX_MIN_IMAGE_H, t::LIGHTBOX_IMAGE_H);
   let thumbnail = workspace.thumbnail(&item);
-  let summary = match (item.kind, item.duration_secs) {
-    (MediaKind::Audio | MediaKind::Video, Some(seconds)) => format!("{} · {seconds:.1}s", item.kind.label()),
+  let asset = workspace.asset_kind(token);
+  let title = item.title.as_deref().or(asset).unwrap_or_else(|| gallery::title(&item));
+  let summary = match (asset, item.kind, item.duration_secs) {
+    (Some(label), _, _) => label.to_owned(),
+    (_, MediaKind::Audio | MediaKind::Video, Some(seconds)) => format!("{} · {seconds:.1}s", item.kind.label()),
     _ => item.kind.label().to_owned(),
   };
   let mut info = column()
@@ -205,7 +208,7 @@ fn lightbox(workspace: &mut Workspace, id: GalleryId, token: &str, width: f32, h
     .gap(t::SM)
     .child(ui::hud(&summary, t::ACCENT_INK))
     .child(
-      label_builder(gallery::title(&item))
+      label_builder(title)
         .font_size(t::TEXT_SIZE)
         .font_weight(FontWeight::SemiBold)
         .color(t::INK)
@@ -237,6 +240,17 @@ fn lightbox(workspace: &mut Workspace, id: GalleryId, token: &str, width: f32, h
     .w(Length::px(t::GALLERY_ACTION_W))
     .disabled(!workspace.can_download(&item))
     .on_click(Action::Download);
+  let extra = if asset.is_some() {
+    ui::control("open-original", "Open in browser")
+      .w(Length::px(t::GENERATE_LIVE_W))
+      .disabled(!is_http_url(&item.full_url))
+      .on_click(Action::OpenAsset)
+  } else {
+    ui::control("copy-prompt", "Copy prompt")
+      .w(Length::px(t::GALLERY_ACTION_W))
+      .disabled(maybe_prompt.is_none())
+      .on_click(Action::CopyPrompt)
+  };
   let buttons = row()
     .key("file-actions")
     .items_center()
@@ -255,12 +269,7 @@ fn lightbox(workspace: &mut Workspace, id: GalleryId, token: &str, width: f32, h
         .on_click(Action::StepMedia(false)),
     )
     .child(row().flex_1())
-    .child(
-      ui::control("copy-prompt", "Copy prompt")
-        .w(Length::px(t::GALLERY_ACTION_W))
-        .disabled(maybe_prompt.is_none())
-        .on_click(Action::CopyPrompt),
-    )
+    .child(extra)
     .child(download)
     .child(
       ui::control("ask-delete", "Delete…")
@@ -275,14 +284,7 @@ fn lightbox(workspace: &mut Workspace, id: GalleryId, token: &str, width: f32, h
       row()
         .key("lightbox-main")
         .gap(t::LG)
-        .child(gallery::preview_node(
-          &thumbnail,
-          preview_width,
-          preview_height,
-          item.kind,
-          gallery::title(&item),
-          None,
-        ))
+        .child(gallery::preview_node(&thumbnail, preview_width, preview_height, item.kind, title, None))
         .child(info),
     )
     .child(buttons)

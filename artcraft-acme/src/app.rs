@@ -21,6 +21,7 @@ use crate::editor::secret::SecretEditor;
 use crate::overlay::{self, Overlay};
 use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
+use crate::server_tools::{self, Tool};
 use crate::shell::{Action, Page, Shell};
 use crate::theme as t;
 use crate::ui::Toast;
@@ -74,6 +75,8 @@ pub(crate) enum Effect {
   Maximize,
   OpenUrl(String),
   SaveMedia { gallery: GalleryId, token: String, filename: String },
+  PickToolInput { tool: Tool, reference: bool, limit: usize },
+  SaveToolOutput { tool: Tool, key: String, filename: String },
 }
 
 pub(crate) struct Frame {
@@ -94,6 +97,10 @@ impl App {
     let mut editor = PromptEditor::new(&mut text);
     if let Page::Create(media) = page {
       editor.reset(&mut text, &workspace.model().draft(media).prompt);
+    } else if let Page::Server(tool) = page
+      && tool.with_prompt()
+    {
+      editor.reset(&mut text, workspace.tool_prompt(tool));
     }
     let mut username = PromptEditor::username(&mut text);
     username.reset(&mut text, "");
@@ -270,6 +277,14 @@ impl App {
     self.workspace.download(gallery, token, path);
   }
 
+  pub fn choose_tool_files(&mut self, tool: Tool, reference: bool, files: Vec<PathBuf>) {
+    self.workspace.tool_select_files(tool, reference, files);
+  }
+
+  pub fn save_tool_output(&mut self, tool: Tool, key: &str, path: PathBuf) {
+    self.workspace.save_tool_output(tool, key, path);
+  }
+
   pub fn set_maximized(&mut self, value: bool) {
     self.maximized = value;
   }
@@ -334,7 +349,10 @@ impl App {
   }
 
   pub fn wheel(&mut self, point: Point<Logical>, lines: i32) -> bool {
-    if self.maybe_overlay.is_none() && self.editor.bounds.contains(point) && matches!(self.page, Page::Create(_)) {
+    if self.maybe_overlay.is_none()
+      && self.editor.bounds.contains(point)
+      && (matches!(self.page, Page::Create(_)) || matches!(self.page, Page::Server(tool) if tool.with_prompt()))
+    {
       self.editor.scroll(&mut self.text, lines);
       true
     } else {
@@ -581,6 +599,10 @@ impl App {
   fn sync_prompt(&mut self) {
     if let Page::Create(media) = self.page {
       self.workspace.model_mut().set_prompt(media, self.editor.text());
+    } else if let Page::Server(tool) = self.page
+      && tool.with_prompt()
+    {
+      self.workspace.set_tool_prompt(tool, self.editor.text());
     }
   }
 
@@ -607,6 +629,10 @@ impl App {
           if let Page::Create(media) = page {
             self.editor.reset(&mut self.text, &self.workspace.model().draft(media).prompt);
             self.maybe_focus_request = Some(Action::EditPrompt);
+          } else if let Page::Server(tool) = page
+            && tool.with_prompt()
+          {
+            self.editor.reset(&mut self.text, self.workspace.tool_prompt(tool));
           }
         }
       },
@@ -685,6 +711,37 @@ impl App {
           } else {
             self.workspace.generate(media);
           }
+        } else if let Page::Server(tool) = self.page {
+          self.workspace.tool_submit(tool, Instant::now());
+        }
+      },
+      Action::ToolPick(tool, reference) => {
+        let limit = if reference { 1 } else { self.workspace.tool_upload_limit(tool) };
+        return Some(Effect::PickToolInput { tool, reference, limit });
+      },
+      Action::ToolSetting(tool, setting) => self.workspace.tool_setting(tool, setting),
+      Action::ToolSubmit(tool) => self.workspace.tool_submit(tool, Instant::now()),
+      Action::ToolOpen(tool, key) => {
+        if let Some(file) = self.workspace.tool_output(tool, &key) {
+          return Some(Effect::OpenUrl(file.media_links.cdn_url.clone()));
+        }
+      },
+      Action::ToolDownload(tool, key) => {
+        if let Some(file) = self.workspace.tool_output(tool, &key) {
+          let ext = server_tools::extension(&file.media_links.cdn_url)
+            .or_else(|| file.media_type.bytes().all(|ch| ch.is_ascii_alphanumeric()).then(|| file.media_type.clone()))
+            .filter(|ext| !ext.is_empty() && ext.len() <= 8);
+          let filename = ext.map_or_else(|| tool.slug().to_owned(), |ext| format!("{}.{ext}", tool.slug()));
+          return Some(Effect::SaveToolOutput { tool, key, filename });
+        }
+      },
+      Action::OpenAsset => {
+        if let Some(Overlay::Media { gallery, token, .. }) = &self.maybe_overlay
+          && let Some(file) = self.workspace.item(*gallery, token)
+          && self.workspace.asset_kind(token).is_some()
+          && is_http_url(&file.full_url)
+        {
+          return Some(Effect::OpenUrl(file.full_url.clone()));
         }
       },
       Action::RetryModels(media) => self.workspace.retry_models(media),
@@ -723,7 +780,12 @@ impl App {
           return Some(Effect::SaveMedia {
             gallery: *gallery,
             token: token.clone(),
-            filename: overlay::download_name(item),
+            filename: if let Some(kind) = self.workspace.asset_kind(token) {
+              let stem = if kind == "3D world" { "artcraft-world" } else { "artcraft-object" };
+              server_tools::extension(&item.full_url).map_or_else(|| stem.to_owned(), |ext| format!("{stem}.{ext}"))
+            } else {
+              overlay::download_name(item)
+            },
           });
         }
       },

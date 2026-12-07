@@ -147,15 +147,16 @@ fn visible_cards(workspace: &mut Workspace, id: GalleryId, start: usize, capacit
     .map(|card| match card {
       Card::Pending(job) => CardView::Pending(job.clone()),
       Card::Failed(job) => CardView::Failed(job.clone()),
-      Card::Finished(item) => CardView::Finished(item.clone(), Thumbnail::Loading),
+      Card::Finished(item) => CardView::Finished(item.clone(), Thumbnail::Loading, None),
     })
     .collect();
   selection
     .into_iter()
     .map(|card| match card {
-      CardView::Finished(item, _) => {
+      CardView::Finished(item, _, _) => {
+        let asset = workspace.asset_kind(&item.token);
         let preview = workspace.thumbnail(&item);
-        CardView::Finished(item, preview)
+        CardView::Finished(item, preview, asset)
       },
       card => card,
     })
@@ -165,7 +166,7 @@ fn visible_cards(workspace: &mut Workspace, id: GalleryId, start: usize, capacit
 enum CardView {
   Pending(PendingJob),
   Failed(FailedJob),
-  Finished(FeedItem, Thumbnail),
+  Finished(FeedItem, Thumbnail, Option<&'static str>),
 }
 
 fn card_view(id: GalleryId, card: &CardView, width: f32) -> Node {
@@ -224,8 +225,8 @@ fn card_view(id: GalleryId, card: &CardView, width: f32) -> Node {
             .on_click(Action::DismissJob(id, job.job_token.clone())),
         );
     },
-    CardView::Finished(item, preview) => {
-      let name = title(item);
+    CardView::Finished(item, preview, asset) => {
+      let name = item.title.as_deref().or(*asset).unwrap_or_else(|| title(item));
       surface = surface
         .key(format!("media/{}", item.token))
         .child(preview_node(
@@ -240,8 +241,9 @@ fn card_view(id: GalleryId, card: &CardView, width: f32) -> Node {
         .child(
           column().px(t::SM).child(
             label_builder(
-              match preview {
-                Thumbnail::Ready(_) => item.kind.label().to_owned(),
+              match (asset, preview) {
+                (Some(label), _) => (*label).to_owned(),
+                (None, Thumbnail::Ready(_)) => item.kind.label().to_owned(),
                 _ => format!("{} · {}", item.kind.label(), preview_status(preview, item.kind)),
               }
               .to_uppercase(),

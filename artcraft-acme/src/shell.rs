@@ -8,6 +8,7 @@ use crate::gallery;
 use crate::overlay::Overlay;
 use crate::prompt_box;
 use crate::prompt_box::PickerMenu;
+use crate::server_tools::{self, Setting, Tool};
 use crate::theme as t;
 use crate::ui::{self, Node, Toast};
 use crate::view_model::{Media, Picker};
@@ -17,10 +18,17 @@ const CREATE: [Page; 5] = [
   Page::Create(Media::Image),
   Page::Create(Media::Video),
   Page::Create(Media::Audio),
-  Page::Object,
-  Page::World,
+  Page::Server(Tool::Object),
+  Page::Server(Tool::World),
 ];
-const STUDIO: [Page; 5] = [Page::EditImage, Page::Stage, Page::EditVideo, Page::RemoveBackground, Page::ExtractFrame];
+const STUDIO: [Page; 6] = [
+  Page::EditImage,
+  Page::Stage,
+  Page::EditVideo,
+  Page::Server(Tool::BackgroundRemoval),
+  Page::ExtractFrame,
+  Page::ToolIndex,
+];
 const RESOURCES: [Resource; 3] = [Resource::Tutorials, Resource::Discord, Resource::GitHub];
 
 pub(crate) struct Shell<'a> {
@@ -37,12 +45,11 @@ pub(crate) struct Shell<'a> {
 pub(crate) enum Page {
   Home,
   Create(Media),
-  Object,
-  World,
+  Server(Tool),
+  ToolIndex,
   EditImage,
   Stage,
   EditVideo,
-  RemoveBackground,
   ExtractFrame,
   Library,
 }
@@ -71,6 +78,12 @@ pub(crate) enum Action {
   Generate,
   RetryModels(Media),
   RetryPrice(Media),
+  ToolPick(Tool, bool),
+  ToolSetting(Tool, Setting),
+  ToolSubmit(Tool),
+  ToolOpen(Tool, String),
+  ToolDownload(Tool, String),
+  OpenAsset,
   GalleryOffset(GalleryId, usize),
   MoreMedia(GalleryId, usize),
   DismissJob(GalleryId, String),
@@ -104,7 +117,7 @@ impl Shell<'_> {
     let content_width = width - sidebar_width - t::SM;
     let mut main = row().key("main").flex_1().mr(t::SM).mb(t::SM);
     if self.sidebar {
-      main = main.child(self.sidebar_view(workspace));
+      main = main.child(self.sidebar_view(workspace, height));
     } else {
       main = main.child(column().key("sidebar-gap").w(Length::px(t::SM)));
     }
@@ -123,6 +136,8 @@ impl Shell<'_> {
     let body_height = height - t::TITLEBAR_HEIGHT - t::HEADER_HEIGHT - toast_height - t::SM - t::LINE_W * 2.0;
     let body = match self.page {
       Page::Create(media) => prompt_box::view(media, workspace, self.maybe_picker, content_width, body_height),
+      Page::Server(tool) => workspace.tool_view(tool, content_width, body_height),
+      Page::ToolIndex => server_tools::view::index(content_width),
       Page::Home => home(content_width),
       Page::Library => gallery::view(workspace, GalleryId::Library, content_width, body_height),
       page => placeholder(page.label(), "This tool is available in the ArtCraft web app.", Some(page), content_width),
@@ -198,15 +213,16 @@ impl Shell<'_> {
       .build()
   }
 
-  fn sidebar_view(&self, workspace: &Workspace) -> Node {
+  fn sidebar_view(&self, workspace: &Workspace, height: f32) -> Node {
+    let height = if height < t::SIDEBAR_COMPACT_AT { t::NAV_COMPACT_HEIGHT } else { t::NAV_HEIGHT };
     let mut sidebar = column().key("sidebar").w(Length::px(t::SIDEBAR_WIDTH)).px(t::MD).pb(t::SM);
-    sidebar = sidebar.child(self.nav(Page::Home));
+    sidebar = sidebar.child(self.nav(Page::Home, height));
     for (label, pages) in
       [("Create", CREATE.as_slice()), ("Studio", STUDIO.as_slice()), ("Assets", &[Page::Library][..])]
     {
       sidebar = sidebar.child(row().key(label).pt(t::XS).pl(t::SM).child(ui::hud(label, t::SIDEBAR_INK)));
       for &page in pages {
-        sidebar = sidebar.child(self.nav(page));
+        sidebar = sidebar.child(self.nav(page, height));
       }
     }
     sidebar = sidebar.child(row().key("resources").pt(t::XS).pl(t::SM).child(ui::hud("Resources", t::SIDEBAR_INK)));
@@ -232,10 +248,18 @@ impl Shell<'_> {
     sidebar.build()
   }
 
-  fn nav(&self, page: Page) -> Node {
+  fn nav(&self, page: Page, height: f32) -> Node {
     let state = if page.is_placeholder() { "soon/" } else { "" };
-    ui::nav_control(format!("nav/{state}{}", page.slug()), page.label(), page.icon())
-      .selected(self.page == page)
+    let label = match page {
+      Page::Server(Tool::Object) => "3D Object",
+      Page::Server(Tool::World) => "3D World",
+      Page::Server(Tool::BackgroundRemoval) => "BG Remove",
+      _ => page.label(),
+    };
+    let in_index = matches!(self.page, Page::Server(tool) if !CREATE.contains(&Page::Server(tool)) && !STUDIO.contains(&Page::Server(tool)));
+    ui::nav_control(format!("nav/{state}{}", page.slug()), label, page.icon())
+      .h(Length::px(height))
+      .selected(self.page == page || (page == Page::ToolIndex && in_index))
       .on_click(Action::Navigate(page))
   }
 }
@@ -246,7 +270,12 @@ impl Page {
       "image" => Some(Self::Create(Media::Image)),
       "video" => Some(Self::Create(Media::Video)),
       "audio" => Some(Self::Create(Media::Audio)),
-      _ => [Self::Home, Self::Library].into_iter().chain(CREATE).chain(STUDIO).find(|page| page.slug() == slug),
+      _ => [Self::Home, Self::Library]
+        .into_iter()
+        .chain(CREATE)
+        .chain(STUDIO)
+        .chain(Tool::ALL.into_iter().map(Self::Server))
+        .find(|page| page.slug() == slug),
     }
   }
 
@@ -256,12 +285,11 @@ impl Page {
       Self::Create(Media::Image) => "create-image",
       Self::Create(Media::Video) => "create-video",
       Self::Create(Media::Audio) => "create-audio",
-      Self::Object => "create-object",
-      Self::World => "create-world",
+      Self::Server(tool) => tool.slug(),
+      Self::ToolIndex => "tools",
       Self::EditImage => "edit-image",
       Self::Stage => "stage",
       Self::EditVideo => "video-editor",
-      Self::RemoveBackground => "remove-background",
       Self::ExtractFrame => "frame-extractor",
       Self::Library => "library",
     }
@@ -271,29 +299,25 @@ impl Page {
     match self {
       Self::Home => "Home",
       Self::Create(media) => media.label(),
-      Self::Object => "3D Object",
-      Self::World => "3D World",
+      Self::Server(tool) => tool.label(),
+      Self::ToolIndex => "Tools",
       Self::EditImage => "Edit Image",
       Self::Stage => "3D Stage",
       Self::EditVideo => "Edit Video",
-      Self::RemoveBackground => "BG Remove",
       Self::ExtractFrame => "Frame Extract",
       Self::Library => "Library",
     }
   }
 
   pub fn is_placeholder(self) -> bool {
-    !matches!(self, Self::Home | Self::Create(_) | Self::Library)
+    matches!(self, Self::EditImage | Self::Stage | Self::EditVideo | Self::ExtractFrame)
   }
 
   pub fn web_url(self) -> &'static str {
     match self {
-      Self::Object => "https://app.getartcraft.com/create-object",
-      Self::World => "https://app.getartcraft.com/create-world",
       Self::EditImage => "https://app.getartcraft.com/pagedraw",
       Self::Stage => "https://app.getartcraft.com/pagescene",
       Self::EditVideo => "https://app.getartcraft.com/video-editor",
-      Self::RemoveBackground => "https://app.getartcraft.com/create-vfx",
       Self::ExtractFrame => "https://app.getartcraft.com/frame-extractor",
       _ => "https://app.getartcraft.com",
     }
@@ -305,11 +329,11 @@ impl Page {
       Self::Create(Media::Image) => "image",
       Self::Create(Media::Video) => "video",
       Self::Create(Media::Audio) => "music",
-      Self::Object | Self::Stage => "box",
-      Self::World => "globe",
+      Self::Server(Tool::Object) | Self::Stage => "box",
+      Self::Server(Tool::World) => "globe",
       Self::EditImage => "pencil",
       Self::EditVideo | Self::ExtractFrame => "film",
-      Self::RemoveBackground => "wand",
+      Self::Server(_) | Self::ToolIndex => "wand",
       Self::Library => "library",
     }
   }
@@ -317,7 +341,7 @@ impl Page {
   fn section(self) -> &'static str {
     match self {
       Self::Home => "ArtCraft",
-      Self::Create(_) | Self::Object | Self::World => "Create",
+      Self::Create(_) | Self::Server(Tool::Object | Tool::World) => "Create",
       Self::Library => "Assets",
       _ => "Studio",
     }

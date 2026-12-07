@@ -20,6 +20,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::app::{App, Effect};
 use crate::diagnostics::{self, Diagnostics};
+use crate::server_tools::Tool;
 use crate::theme as t;
 use crate::workspace::Workspace;
 
@@ -386,6 +387,27 @@ impl LiveWindow {
           rfd::FileDialog::new().set_parent(self.window.as_ref()).set_file_name(filename).save_file()
         {
           app.save_media(gallery, &token, path);
+        }
+      },
+      Effect::PickToolInput { tool, reference, limit } => {
+        let dialog = rfd::FileDialog::new().set_parent(self.window.as_ref());
+        let dialog = if tool == Tool::BackgroundChange && !reference {
+          dialog.add_filter("Video files", &["mp4"])
+        } else {
+          dialog.add_filter("Image files", &["png", "jpg", "jpeg", "webp"])
+        };
+        let files = if limit > 1 {
+          dialog.pick_files().unwrap_or_default()
+        } else {
+          dialog.pick_file().into_iter().collect()
+        };
+        app.choose_tool_files(tool, reference, files);
+      },
+      Effect::SaveToolOutput { tool, key, filename } => {
+        if let Some(path) =
+          rfd::FileDialog::new().set_parent(self.window.as_ref()).set_file_name(filename).save_file()
+        {
+          app.save_tool_output(tool, &key, path);
         }
       },
     }

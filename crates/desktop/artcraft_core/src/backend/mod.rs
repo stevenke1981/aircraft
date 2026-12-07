@@ -5,6 +5,7 @@ pub mod audio;
 pub mod media_cache;
 pub mod providers;
 pub mod session;
+pub mod tools;
 pub mod wire;
 
 use std::future::Future;
@@ -45,6 +46,7 @@ use providers::jobs::{JobStore, ProviderJob};
 use providers::submit::SubmitError;
 use providers::worker::Worker;
 use session::Credentials;
+use tools::{FailedRequest, ToolEvent};
 use wire::{AudioModels, BatchMedia, CharactersPage, MediaFile, PromptResponse, SessionInfo, SessionJobs, SessionUser, UploadResponse, UserMediaList};
 
 /// Items per library page (`useGalleryData`'s `PAGE_SIZE`).
@@ -191,6 +193,9 @@ pub struct Backend {
   ctx: RepaintHandle,
   tx: Sender<Event>,
   rx: Receiver<Event>,
+  tools_tx: Sender<ToolEvent>,
+  tools_rx: Receiver<ToolEvent>,
+  report_tool_failures: bool,
   host: ApiHost,
   root: PathBuf,
   creds: Arc<RwLock<Option<Credentials>>>,
@@ -204,6 +209,7 @@ impl Backend {
   pub fn new(ctx: RepaintHandle) -> Self {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("artcraft-io").enable_all().build().expect("tokio runtime");
     let (tx, rx) = channel();
+    let (tools_tx, tools_rx) = channel();
     let root = session::data_root();
     let host = session::api_host(&root);
     let creds = session::load(&root);
@@ -211,7 +217,7 @@ impl Backend {
     let (accounts, jobs) = (ProviderAccounts::load(&root), JobStore::load(&root));
     let creds = Arc::new(RwLock::new(creds));
     rt.spawn(Worker { host: host.clone(), creds: creds.clone(), http: http.clone(), accounts: accounts.clone(), jobs: jobs.clone(), tx: tx.clone(), ctx: ctx.clone() }.run());
-    Self { rt, ctx, tx, rx, host, root, creds, http, device_login_cancel: Arc::new(AtomicBool::new(false)), accounts, jobs }
+    Self { rt, ctx, tx, rx, tools_tx, tools_rx, report_tool_failures: false, host, root, creds, http, device_login_cancel: Arc::new(AtomicBool::new(false)), accounts, jobs }
   }
 
   pub fn runtime(&self) -> tokio::runtime::Handle {
@@ -554,12 +560,16 @@ impl Backend {
     if api.creds.is_none() {
       return;
     }
+    let failures = self.tool_failure_sender();
     self.spawn(move |tx| async move {
       match api.get_json::<SessionJobs>("/v1/jobs/session").await {
         Ok(jobs) => {
           let _ = tx.send(Event::Jobs(jobs.jobs));
         },
-        Err(err) => warn!("Polling jobs failed: {err}"),
+        Err(err) => {
+          warn!("Polling jobs failed: {err}");
+          send_tool_failure(failures, FailedRequest::Poll, err);
+        },
       }
     });
   }
@@ -585,12 +595,16 @@ impl Backend {
   /// Lists every file a batch job produced.
   pub fn load_batch(&self, job_token: String, batch_token: String) {
     let api = self.api();
+    let failures = self.tool_failure_sender();
     self.spawn(move |tx| async move {
       match api.get_json::<BatchMedia>(&format!("/v1/media_files/batch_gen_redux/{batch_token}")).await {
         Ok(batch) => {
           let _ = tx.send(Event::Batch { job_token, items: batch.media_files });
         },
-        Err(err) => warn!("Loading batch {batch_token} failed: {err}"),
+        Err(err) => {
+          warn!("Loading batch {batch_token} failed: {err}");
+          send_tool_failure(failures, FailedRequest::Batch(job_token), err);
+        },
       }
     });
   }
@@ -598,13 +612,20 @@ impl Backend {
   /// Fetches the prompt record behind a generation (for Recreate and the list view).
   pub fn load_prompt(&self, prompt_token: String) {
     let api = self.api();
+    let failures = self.tool_failure_sender();
     self.spawn(move |tx| async move {
       match api.get_json::<PromptResponse>(&format!("/v1/prompts/{prompt_token}")).await {
         Ok(r) if r.success => {
           let _ = tx.send(Event::Prompt(r.prompt));
         },
-        Ok(_) => warn!("Prompt {prompt_token} not found"),
-        Err(err) => warn!("Loading prompt {prompt_token} failed: {err}"),
+        Ok(_) => {
+          warn!("Prompt {prompt_token} not found");
+          send_tool_failure(failures, FailedRequest::Prompt(prompt_token), "ArtCraft could not find the prompt.".into());
+        },
+        Err(err) => {
+          warn!("Loading prompt {prompt_token} failed: {err}");
+          send_tool_failure(failures, FailedRequest::Prompt(prompt_token), err);
+        },
       }
     });
   }
@@ -697,6 +718,7 @@ impl Backend {
 
   pub fn delete_media(&self, token: String) {
     let api = self.api();
+    let failures = self.tool_failure_sender();
     self.spawn(move |tx| async move {
       match delete_media_file(&api.host, api.creds.as_ref(), &MediaFileToken::new(token.clone())).await {
         Ok(_) => {
@@ -704,7 +726,12 @@ impl Backend {
           let _ = tx.send(Event::Toast { error: false, message: "File deleted.".to_owned() });
         },
         Err(err) => {
-          let _ = tx.send(Event::Toast { error: true, message: format!("Couldn't delete: {}", api_message(&err)) });
+          let message = format!("Couldn't delete: {}", api_message(&err));
+          if let Some(failures) = failures {
+            send_tool_failure(Some(failures), FailedRequest::Delete(token), message);
+          } else {
+            let _ = tx.send(Event::Toast { error: true, message });
+          }
         },
       }
     });
@@ -713,6 +740,7 @@ impl Backend {
   /// Downloads `url` to `path`.
   pub fn save_url(&self, url: String, path: PathBuf) {
     let http = self.http.clone();
+    let failures = self.tool_failure_sender();
     self.spawn(move |tx| async move {
       let result = async {
         let bytes = http.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
@@ -724,13 +752,22 @@ impl Backend {
           let _ = tx.send(Event::Saved(path));
         },
         Err(err) => {
-          let _ = tx.send(Event::Toast { error: true, message: format!("File download failed: {err}") });
+          let message = format!("File download failed: {err}");
+          if let Some(failures) = failures {
+            send_tool_failure(Some(failures), FailedRequest::Download(path), message);
+          } else {
+            let _ = tx.send(Event::Toast { error: true, message });
+          }
         },
       }
     });
   }
 
   // --- Plumbing ----------------------------------------------------------------------------
+
+  fn tool_failure_sender(&self) -> Option<Sender<ToolEvent>> {
+    self.report_tool_failures.then(|| self.tools_tx.clone())
+  }
 
   fn api(&self) -> Api {
     let creds = self.creds.read().ok().and_then(|c| c.as_ref().map(Credentials::to_set));
@@ -752,6 +789,12 @@ impl Backend {
       task(tx).await;
       ctx.request_repaint();
     });
+  }
+}
+
+fn send_tool_failure(sender: Option<Sender<ToolEvent>>, request: FailedRequest, message: String) {
+  if let Some(sender) = sender {
+    let _ = sender.send(ToolEvent::Failed { request, message });
   }
 }
 
