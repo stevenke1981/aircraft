@@ -1,3 +1,5 @@
+mod asset;
+mod project;
 mod viewport;
 mod web;
 

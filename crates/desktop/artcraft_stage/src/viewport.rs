@@ -158,6 +158,90 @@ impl Projection {
   }
 }
 
+impl Ray {
+  pub fn point(self, distance: f32) -> Vec3 {
+    self.origin + self.direction * distance
+  }
+
+  pub fn in_model(self, model: Mat4) -> Option<Self> {
+    let inverse = model.inverse();
+    inverse.is_finite().then(|| Self {
+      origin: inverse.transform_point3(self.origin),
+      direction: inverse.transform_vector3(self.direction),
+    })
+  }
+
+  pub fn bounds_distance(self, pose: Pose, min: Vec3, max: Vec3) -> Option<f32> {
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    if let Some(local) = self.in_model(pose.matrix) {
+      return hit_bounds(
+        Self {
+          origin: local.origin - center,
+          ..local
+        },
+        half,
+      )
+      .map(|(near, _)| near);
+    }
+    let half = pose.world_half_extent(half).max(Vec3::splat(0.002));
+    let origin = self.origin - pose.matrix.transform_point3(center);
+    hit_bounds(Self { origin, ..self }, half).map(|(near, _)| near)
+  }
+
+  pub fn ground_distance(self) -> Option<f32> {
+    self.height_distance(0.0)
+  }
+
+  pub fn primitive_surface(self, pose: Pose, shape: PrimitiveKind) -> Option<f32> {
+    let ray = self.in_model(pose.matrix)?;
+    match shape {
+      PrimitiveKind::Box => {
+        let (near, far) = hit_bounds(ray, Vec3::splat(0.5))?;
+        Some(if near > 0.0 { near } else { far })
+      },
+      PrimitiveKind::Sphere => positive_roots(ray.origin, ray.direction).next(),
+      PrimitiveKind::Cylinder => {
+        let radial = |value: Vec3| value.with_y(0.0);
+        positive_roots(radial(ray.origin), radial(ray.direction))
+          .filter(|&distance| ray.point(distance).y.abs() <= 0.5)
+          .chain([-0.5, 0.5].into_iter().filter_map(|height| {
+            let distance = ray.height_distance(height)?;
+            (radial(ray.point(distance)).length_squared() <= 0.25).then_some(distance)
+          }))
+          .min_by(f32::total_cmp)
+      },
+      PrimitiveKind::Plane => {
+        let distance = ray.ground_distance()?;
+        let point = ray.point(distance);
+        (point.x.abs() <= 0.5 && point.z.abs() <= 0.5).then_some(distance)
+      },
+      _ => None,
+    }
+  }
+
+  /// Distance is measured along the original world ray if this ray was transformed to model space.
+  pub fn triangle_distance(self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let (edge_ab, edge_ac) = (b - a, c - a);
+    let p = self.direction.cross(edge_ac);
+    let determinant = edge_ab.dot(p);
+    if determinant.abs() <= 1e-8 {
+      return None;
+    }
+    let offset = self.origin - a;
+    let u = offset.dot(p) / determinant;
+    let q = offset.cross(edge_ab);
+    let v = self.direction.dot(q) / determinant;
+    let distance = edge_ac.dot(q) / determinant;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=FAR).contains(&distance)).then_some(distance)
+  }
+
+  fn height_distance(self, height: f32) -> Option<f32> {
+    let distance = (height - self.origin.y) / self.direction.y;
+    (0.0..=FAR).contains(&distance).then_some(distance)
+  }
+}
+
 impl Pose {
   pub fn center(self) -> Vec3 {
     self.matrix.w_axis.truncate()
@@ -175,6 +259,18 @@ impl Pose {
         + (self.matrix.y_axis.truncate() * half.y).length()
         + (self.matrix.z_axis.truncate() * half.z).length(),
     )
+  }
+
+  pub fn world_bounds(self, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let center = self.matrix.transform_point3((min + max) * 0.5);
+    let half = self.world_half_extent((max - min) * 0.5);
+    (center - half, center + half)
+  }
+
+  fn world_half_extent(self, half: Vec3) -> Vec3 {
+    self.matrix.x_axis.truncate().abs() * half.x
+      + self.matrix.y_axis.truncate().abs() * half.y
+      + self.matrix.z_axis.truncate().abs() * half.z
   }
 }
 
@@ -220,19 +316,7 @@ pub fn pick_node(document: &StageDocument, ray: Ray) -> Option<&StageNode> {
       if !pose.visible {
         return None;
       }
-      let inverse = pose.matrix.inverse();
-      let distance = if inverse.is_finite() {
-        let local =
-          Ray { origin: inverse.transform_point3(ray.origin), direction: inverse.transform_vector3(ray.direction) };
-        hit_bounds(local, half)
-      } else {
-        // A flattened primitive can still render and be selected by its world bounds.
-        let half = pose.matrix.x_axis.truncate().abs() * half.x
-          + pose.matrix.y_axis.truncate().abs() * half.y
-          + pose.matrix.z_axis.truncate().abs() * half.z;
-        let centered = Ray { origin: ray.origin - pose.center(), ..ray };
-        hit_bounds(centered, half.max(Vec3::splat(0.002)))
-      }?;
+      let distance = ray.bounds_distance(pose, -half, half)?;
       Some((distance, node))
     })
     .min_by(|(left, _), (right, _)| left.total_cmp(right))
@@ -260,7 +344,7 @@ fn rotation(transform: Transform) -> Quat {
   Quat::from_euler(EulerRot::XYZ, x, y, z)
 }
 
-fn hit_bounds(ray: Ray, half: Vec3) -> Option<f32> {
+fn hit_bounds(ray: Ray, half: Vec3) -> Option<(f32, f32)> {
   let (mut near, mut far) = (0.0_f32, FAR);
   for axis in 0..3 {
     let origin = ray.origin[axis];
@@ -279,5 +363,15 @@ fn hit_bounds(ray: Ray, half: Vec3) -> Option<f32> {
       return None;
     }
   }
-  Some(near)
+  Some((near, far))
+}
+
+fn positive_roots(origin: Vec3, velocity: Vec3) -> impl Iterator<Item = f32> {
+  let a = velocity.length_squared();
+  let half_b = origin.dot(velocity);
+  let discriminant = half_b * half_b - a * (origin.length_squared() - 0.25);
+  let offset = discriminant.sqrt();
+  [(-half_b - offset) / a, (-half_b + offset) / a]
+    .into_iter()
+    .filter(|root| (0.0..=FAR).contains(root))
 }

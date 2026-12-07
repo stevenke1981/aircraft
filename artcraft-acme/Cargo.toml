@@ -43,3 +43,12 @@ unicode-segmentation = "1"
 url.workspace = true
 wgpu = "=29.0.4"
 winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+inputkit = "=0.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+x11rb = "0.13"

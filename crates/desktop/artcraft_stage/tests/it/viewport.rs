@@ -1,4 +1,4 @@
-use artcraft_stage::viewport::{Axis, Gizmo, OrbitCamera, Space, ViewportRect, pick_node, world_pose};
+use artcraft_stage::viewport::{Axis, Gizmo, OrbitCamera, Ray, Space, ViewportRect, pick_node, world_pose};
 use artcraft_stage::{NodeKind, PrimitiveKind, SceneEditor, StageDocument, StageTool};
 use glam::{Vec2, Vec3};
 
@@ -53,6 +53,30 @@ fn a_flattened_primitive_still_has_pickable_bounds() {
   let projection = OrbitCamera::new(Vec3::ZERO, 0.0, 0.0, 6.0).project(rect).unwrap();
   let ray = projection.ray(rect.origin + rect.size * 0.5).unwrap();
   assert_eq!(pick_node(&doc, ray).unwrap().id, "flat");
+}
+
+#[test]
+fn a_drop_ray_finds_a_curved_surface_above_the_ground() {
+  let mut sphere = box_node("sphere", [0.0, 0.5, 0.0]);
+  sphere.kind = NodeKind::Primitive {
+    shape: PrimitiveKind::Sphere,
+  };
+  let doc = StageDocument::from_parts(vec![sphere], vec![], None).unwrap();
+  let pose = world_pose(&doc, "sphere", None).unwrap();
+  let ray = Ray {
+    origin: Vec3::new(0.3, 4.0, 0.0),
+    direction: -Vec3::Y,
+  };
+  let hit = ray.primitive_surface(pose, PrimitiveKind::Sphere).unwrap();
+  let point = ray.point(hit);
+  assert!((point.distance(pose.center()) - 0.5).abs() < 1e-5);
+  assert!(hit < ray.ground_distance().unwrap());
+  let miss = Ray {
+    origin: ray.origin + Vec3::Z,
+    ..ray
+  };
+  assert!(miss.primitive_surface(pose, PrimitiveKind::Sphere).is_none());
+  assert!(miss.point(miss.ground_distance().unwrap()).y.abs() < 1e-5);
 }
 
 #[test]
