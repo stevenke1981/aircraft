@@ -688,9 +688,12 @@ dependencies = [
  "anyhow",
  "arboard",
  "artcraft_core",
+ "artcraft_stage",
+ "bytemuck",
  "chrono",
  "cosmic-text",
  "env_logger",
+ "glam",
  "image",
  "log",
  "open",
@@ -701,6 +704,7 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "url",
+ "wgpu 29.0.4",
  "winit",
 ]
 

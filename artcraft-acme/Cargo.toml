@@ -25,9 +25,12 @@ accesskit_winit = "0.29"
 anyhow = "1"
 arboard = { version = "3", default-features = false }
 artcraft_core = { path = "../crates/desktop/artcraft_core" }
+artcraft_stage = { path = "../crates/desktop/artcraft_stage" }
+bytemuck = { version = "1", features = ["derive"] }
 chrono.workspace = true
 cosmic-text = "0.14"
 env_logger = "0.11"
+glam = "0.32"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 log = "0.4"
 open = "5"
@@ -38,4 +41,5 @@ serde_json.workspace = true
 tempfile.workspace = true
 unicode-segmentation = "1"
 url.workspace = true
+wgpu = "=29.0.4"
 winit = "0.30"
