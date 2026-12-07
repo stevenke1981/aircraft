@@ -35,6 +35,10 @@ Select a primitive in the viewport or Outliner, then edit its position, rotation
 
 Use Tab and Enter for primitive creation, World/Local axes, snapping, and the rest of the toolbar. Use Up and Down on an Outliner row to select adjacent objects. World-axis scaling of rotated objects uses weighted local scale factors, because scene transforms store position, rotation, and scale.
 
+Choose **Import GLB** to add a local model at the scene origin, or drop a GLB onto the viewport to place its authored origin at the surface under the pointer. Models use glTF metres and the +Y up axis. The Outliner shows why a model could not load. Restore the GLB if it moved, then focus **Retry** and press Enter.
+
+Use **Save project** and **Open project** for local `.stage.json` files (Ctrl+S and Ctrl+O, or Command on macOS). Projects store node IDs, transforms, materials, and file references. Keep the referenced GLBs at those paths when reopening a project. ArtCraft Library model downloads are unavailable in this build.
+
 ## PNG diagnostics
 
 ```powershell
@@ -51,6 +55,8 @@ Remove-Item Env:ARTCRAFT_MOCK, Env:ARTCRAFT_PAGE, Env:ARTCRAFT_SCREENSHOT, Env:A
 In windowed mode, `ARTCRAFT_SCREENSHOT` saves the scene at the window's actual size and DPI. Set `ARTCRAFT_SCREENSHOT_EXIT=1` to close the window after capture. Stage diagnostics wait for the viewport frame. Other pages can show loading states on their first frame. An invalid page or an unwritable output path produces a nonzero exit.
 
 `ARTCRAFT_PAGE` accepts `home`, `create-image`, `create-video`, `create-audio`, and `library`. The short aliases are `image`, `video`, and `audio`. Tool previews use `tools`, `draw`, `edit-image`, `stage`, `video-editor`, `frame-extractor`, `remove-background`, `background-change`, `image-angles`, `create-object`, `create-world`, `image-watermark-remover`, and `video-watermark-remover`.
+
+For Stage diagnostics, set `ARTCRAFT_STAGE_PROJECT` to a local project path. Generate the original Stage sample projects from the workspace root with `cargo run -p artcraft_stage --example phase6_fixture -- artcraft-acme/target/phase6-qa/fixtures`. In Stage mock mode, set `ARTCRAFT_STAGE_WINDOW=1` and omit the screenshot paths to exercise a native window at `ARTCRAFT_SCREENSHOT_SIZE` and `ARTCRAFT_SCREENSHOT_SCALE`. Set `RUST_LOG=artcraft_acme=debug` for presentation intervals and Stage worker timings.
 
 ## Code
 

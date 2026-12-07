@@ -122,3 +122,59 @@ AcmeUI `9f5254a` 的 device／queue 為 renderer 私有欄位，公開影像介�
 `NOT_RUN` 實際螢幕閱讀器朗讀、其他 GPU／作業系統與後續里程碑的大型 GLB 場景。
 
 本機實作提交為 `7aebc86`、`fdc12d3`、`46e03a3`。驗收檔案在忽略的 `artcraft-acme/target/phase5-qa/`。
+
+## Phase 6 · 3D Stage 里程碑 3
+
+- `PASS` **Import GLB** 使用原生檔案選擇器。拖入 viewport 時，射線優先命中可見模型的幾何表面，否則落在地面。資產以 glTF 公尺和 +Y up 匯入，落點是模型原點。實測地面落點為 `(1.285, 0, −0.690)`，模型表面落點為 `(−0.055, 1.540, −0.136)`。原生 **Save project** 另存後，以 **Open project** 重開並選取相同物件，Inspector 顯示同一組位置。[操作紀錄](target/phase6-qa/native-ui.json) · [另存檔](target/phase6-qa/native-roundtrip.stage.json)
+- `PASS` GLB 後台解碼支援靜態三角網格、內嵌 PNG/JPEG，以及 base color、metallic-roughness、normal 貼圖。共用的解碼快取及 GPU 快取各有 192 MiB 上限，GPU 另限 128 個資產及每幀 100 萬個可見 GLB 三角形。限制包括 GLB 64 MiB、JSON 4 MiB、每資產 25 萬個三角形和 75 萬個頂點、貼圖長邊 4096、內嵌貼圖解碼後總計 64 MiB。亦限制階層、accessor、壓縮貼圖和稀疏資料的工作量。惡意或無效輸入測試涵蓋截斷、越界、超限及不支援的格式。快取命中會立即回報「已新增」。[解碼限制](../crates/desktop/artcraft_stage/src/asset.rs) · [授權與依賴用途](ATTRIBUTION.md)
+- `PASS` 素材請求比對場景世代、物件 ID、來源與請求序號。替換場景、刪除或復原同一 ID 後，過期結果會在加入快取前捨棄。原生專案以分離的背景工作讀寫，保存穩定 ID、材質、變形、場景資料及資產參照。存檔透過同目錄暫存檔原子替換。相對路徑以專案目錄解析，另存至其他目錄時，存檔快照會將原相對參照轉為絕對路徑，保留指向的檔案。[專案測試](../crates/desktop/artcraft_stage/tests/it/project.rs) · [快取測試](src/stage/assets/tests.rs)
+- `PASS` 檔案缺失、格式不支援與載入失敗在 Outliner 提供原因及 **Retry**。原生 UIA 確認可從物件列按 Tab 聚焦 Retry，還原檔案後按 Enter 會重載並將焦點移回物件列。AccessKit 提供 ListBox、已選狀態、可聚焦按鈕和錯誤即時區域。載入 Workshop 期間以鍵盤和滑鼠各切換一次 Snap，切換生效時 Outliner 仍顯示模型正在載入。[重試完成](target/phase6-qa/retry-restored.png) · [鍵盤](target/phase6-qa/native-ui.json) · [滑鼠](target/phase6-qa/native-pointer-loading.json)
+- `PASS` 初次截圖重現了 1440×900 的 `Rotate` 字形缺筆。文字貼圖對齊實體像素後，兩個尺寸的標籤都已清楚。快捷提示改用 13 px，最小窗 Inspector 的角度單位完整可見。已檢視實際成像，獨立審查 **93/100**，構圖 4、文字 5、色彩 5、間距 4、互動 5、風格與用途 5。較長的物件列與 Inspector 標題會縮略，完整錯誤及輔助名稱仍可取得。無重大視覺缺陷。[初次截圖](target/phase6-qa/pylon-initial.png) · [材質 GLB](target/phase6-qa/pylon-1440x900.png) · [錯誤 960×640](target/phase6-qa/placeholder-960x640.png) · [最小窗 150%](target/phase6-qa/placeholder-960x640-dpi150.png) · [AccessKit](target/phase6-qa/placeholder-960x640-dpi150.json)
+- `PASS` Windows x64、Rust 1.99。四套件通過 `cargo build --locked --offline`、`cargo test --locked --offline` 與 `cargo clippy --locked --offline --all-targets --no-deps`。Stage 37 項（8 單元、29 整合）、Acme 39 項、core 50 項、native 28 項通過，native 有 1 項既有忽略。Stage 與 Acme 無新增 Clippy 警告。Core 與 native 仍有既有的 `chunks_exact` 警告。Workspace `Cargo.lock` 的增量登錄了這兩個套件使用的新依賴與既有版本。[建置](target/phase6-qa/build.log) · [四套件測試](target/phase6-qa/tests.log) · [Acme 最終測試](target/phase6-qa/acme-final-tests.log) · [Clippy](target/phase6-qa/clippy.log) · [Acme 最終 Clippy](target/phase6-qa/acme-final-clippy.log)
+
+### RTX 3060 原生環繞
+
+Rust 程序生成的 Workshop 含 20 個可見 GLB 實例、234,240 個三角形與八張 1024×1024 貼圖。Windows dev build，Ryzen 9 3900X，RTX 3060 12 GB，驅動 610.88，Vulkan 4× MSAA。實體視窗為 1440×900，診斷渲染為 100%，作業系統螢幕縮放為 150%，內部 Stage 目標為 908×574。使用 165 點滑鼠右鍵路徑，取暖機後連續環繞的 10.003 秒，期間關閉 PNG 診斷。呈現時間取自應用程式成功呈現呼叫，Stage 內容更新則以影像版本對應下一次呈現。[場景](target/phase6-qa/workshop-1440x900.png) · [環繞後](target/phase6-qa/workshop-orbit-after.png) · [場景清單](target/phase6-qa/fixtures/manifest.json) · [原始紀錄](target/phase6-qa/workshop-live.log) · [量測統計](target/phase6-qa/workshop-measurement.json) · [再生方式](../crates/desktop/artcraft_stage/examples/PHASE6_FIXTURES.md)
+
+| 量測項目                         | 樣本 | p50 (ms) | p95 (ms) |
+| -------------------------------- | ---: | -------: | -------: |
+| 視窗呈現間隔                     |  596 |   16.743 |   18.115 |
+| 內容更新的 Stage 呈現間隔        |  533 |   16.823 |   32.380 |
+| 視窗繪製與呈現呼叫               |  596 |   13.620 |   16.400 |
+| Stage worker 整幀                |  534 |    4.778 |    8.631 |
+| Stage 提交至解除映射，含繪製     |  534 |    2.844 |    6.342 |
+
+`PASS` 兩種呈現間隔的 p95 均低於 33.3 ms。從專案開啟到首次完整呈現為 2,317.44 ms，GLB 解碼耗時 1,538.58 ms，GPU 建立資產與貼圖上傳耗時 12.4 ms。解碼完成前視窗已呈現 67 幀。環繞前後工作集為 344.65→346.80 MiB，Private Bytes 為 755.54→767.66 MiB。這是前後快照。共用資產佔用解碼快取 32.43 MiB，GPU 資產快取估算 43.09 MiB。[記憶體快照](target/phase6-qa/workshop-process-memory.json)
+
+另測無繪製與 PNG 編碼的 1440×900 RGBA8 texture copy + map + unpack，各 200 次，Vulkan p50/p95 為 1.32/1.62 ms，DX12 為 1.92/2.67 ms。1440×900 Workshop RGB 的 PNG 編碼另取 40 筆，預設 debug 編碼到記憶體 p50/p95 為 933.48/953.53 ms。PNG 診斷在視窗執行緒編碼。[Vulkan 讀回](target/phase6-qa/gpu/copy_only-vulkan.log) · [DX12 讀回](target/phase6-qa/gpu/dx12/copy_only.log) · [PNG 編碼](target/phase6-qa/png-only.log)
+
+### Core Library 串接契約
+
+`NOT_RUN` 正式 Library 模型下載。Core 的 `Backend::load_library` 可用 `"mesh,dimensional"` 列出素材，並依回傳的檔案類型辨識 GLB。`load_tool_asset` 可取媒體資訊和 CDN URL。`save_url` 先以 `.bytes().await` 收完整 body，因此 Stage 需要以下具串流上限的介面。
+
+```rust
+// artcraft_core::backend::Backend
+pub fn load_library_glb(&self, id: u64, token: String, max_bytes: std::num::NonZeroUsize);
+
+// artcraft_core::backend::tools::ToolEvent
+LibraryGlb {
+  id: u64,
+  token: String,
+  result: Result<std::sync::Arc<[u8]>, LibraryGlbError>,
+}
+
+pub enum LibraryGlbError {
+  NotSignedIn,
+  InvalidToken,
+  UnsupportedMedia,
+  UntrustedCdn,
+  TooLarge { limit: usize },
+  RequestFailed(String),
+}
+```
+
+Core 應以已登入的媒體查詢確認 token 對應 GLB mesh 或舊版 dimensional 素材。下載使用允許的 HTTPS CDN，逐跳檢查重新導向，並設逾時及逐段位元組上限。錯誤文字應排除憑證與簽署 URL。Acme 的 `LibraryModelSource` 測試用 Rust 原創 GLB 模擬回覆，涵蓋共用快取、場景替換與節點刪除。實際介面會顯示 Library 模型目前不可用。[Core 既有介面](../crates/desktop/artcraft_core/src/backend/mod.rs) · [來源契約](src/stage/assets.rs)
+
+其他驗證限制為實際螢幕閱讀器朗讀與非 Windows 原生拖放 `NOT_RUN`。無法取得畫面座標的平台可用檔案選擇器。拖放以幾何三角形為準，遮罩透明處或單面背面仍可能被幾何射線命中。本階段支援靜態 GLB 2.0 三角網格及所列貼圖，動畫、骨架、外部資源、glTF extensions 與需要 alpha blending 的材質會回報不支援。
+
+本機實作提交為 `b3bdc2e`、`f508474`、`9aef06d`、`d27088a`、`f12d0ef`。測試視窗已關閉，驗收檔案位於忽略的 `artcraft-acme/target/phase6-qa/`。
