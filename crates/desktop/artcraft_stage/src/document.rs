@@ -65,6 +65,7 @@ pub enum PrimitiveKind {
   Cone,
   Cylinder,
   Sphere,
+  Plane,
   Donut,
   PointLight,
   DirectionalLight,

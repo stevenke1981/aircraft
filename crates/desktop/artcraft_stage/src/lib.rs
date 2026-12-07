@@ -3,6 +3,7 @@
 
 mod document;
 mod editor;
+pub mod viewport;
 pub mod web;
 
 pub use document::{
