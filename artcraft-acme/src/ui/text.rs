@@ -145,10 +145,13 @@ impl TextSystem {
         TextAlign::Center => leftover / 2.0,
         TextAlign::Right => leftover,
       };
+      // The bitmap already has one texel per physical pixel. A fractional origin
+      // can put software-compositor sample centers on texel edges.
+      let snap = |coordinate: f32| (coordinate * scale).round() / scale;
       painter.image(
         Rect::new(
-          rect.origin.x.get() + offset,
-          rect.origin.y.get() + (size.1 - height).max(0.0) / 2.0,
+          snap(rect.origin.x.get() + offset),
+          snap(rect.origin.y.get() + (size.1 - height).max(0.0) / 2.0),
           width,
           height,
         ),
