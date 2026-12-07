@@ -27,7 +27,7 @@ pub fn player(ui: &mut Ui, id: Id, audio: &mut AudioPlayer, url: &str, duration_
   // Clicks between the controls stay with the player (they don't open the card underneath).
   ui.interact(rect, id.with("bg"), Sense::click());
   let ctx = ui.ctx().clone();
-  let waveform = audio.waveform(&ctx, url);
+  let waveform = audio.waveform(url);
   let playback = audio.track(url);
   let duration = match &waveform {
     WaveformLookup::Ready(w) => Some(w.duration),
@@ -53,7 +53,7 @@ pub fn player(ui: &mut Ui, id: Id, audio: &mut AudioPlayer, url: &str, duration_
     _ => icons::paint(ui.painter(), glyph.translate(vec2(button_d * 0.04, 0.0)), Icon::Play, Color32::BLACK),
   }
   if resp.clicked() {
-    audio.toggle_track(&ctx, url);
+    audio.toggle_track(url);
   }
 
   // Volume, then the time, from the right.
@@ -76,7 +76,7 @@ pub fn player(ui: &mut Ui, id: Id, audio: &mut AudioPlayer, url: &str, duration_
     }
     if let Some(pointer) = wave_resp.interact_pointer_pos().filter(|_| wave_resp.clicked()) {
       let frac = ((pointer.x - wave.left()) / wave.width()).clamp(0.0, 1.0);
-      audio.seek_track(&ctx, url, duration.map_or(0.0, |d| frac * d));
+      audio.seek_track(url, duration.map_or(0.0, |d| frac * d));
     }
   }
   rect

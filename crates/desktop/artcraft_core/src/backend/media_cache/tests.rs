@@ -1,9 +1,13 @@
-use super::{ANIMATED_MAX_FRAMES, ANIMATED_SIDE, MAX_DECODED_SIDE, decode, decode_frames, image_to_color_image, to_color_image};
+use super::{ANIMATED_MAX_FRAMES, ANIMATED_SIDE, MAX_DECODED_SIDE, decode, decode_frames, image_to_rgba};
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
-use egui::Color32;
 use image::codecs::gif::GifEncoder;
 use image::codecs::png::PngEncoder;
 use image::{Delay, DynamicImage, ExtendedColorType, Frame, ImageBuffer, ImageEncoder, Rgb, RgbaImage};
+
+
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+const TRANSPARENT: [u8; 4] = [0, 0, 0, 0];
 
 #[test]
 fn still_preview_averages_u16_before_rounding_to_rgba8() {
@@ -15,9 +19,9 @@ fn still_preview_averages_u16_before_rounding_to_rgba8() {
   let bytes = png16(width, 2, ExtendedColorType::Rgba16, samples);
 
   let preview = decode(&bytes).unwrap();
-  assert_eq!(preview.size, [MAX_DECODED_SIDE as usize, 1]);
-  assert_eq!(preview.pixels[0], Color32::BLACK);
-  assert!(preview.pixels.iter().all(|&pixel| pixel == Color32::BLACK));
+  assert_eq!(size(&preview), [MAX_DECODED_SIDE as usize, 1]);
+  assert_eq!(pixels(&preview)[0], BLACK);
+  assert!(pixels(&preview).iter().all(|&pixel| pixel == BLACK));
 }
 
 #[test]
@@ -27,9 +31,9 @@ fn still_preview_averages_u16_alpha_before_quantization() {
   let bytes = png16(width, 2, ExtendedColorType::La16, samples);
 
   let preview = decode(&bytes).unwrap();
-  assert_eq!(preview.size, [MAX_DECODED_SIDE as usize, 1]);
-  assert_eq!(preview.pixels[0], Color32::TRANSPARENT);
-  assert!(preview.pixels.iter().all(|&pixel| pixel == Color32::TRANSPARENT));
+  assert_eq!(size(&preview), [MAX_DECODED_SIDE as usize, 1]);
+  assert_eq!(pixels(&preview)[0], TRANSPARENT);
+  assert!(pixels(&preview).iter().all(|&pixel| pixel == TRANSPARENT));
 }
 
 #[test]
@@ -37,28 +41,28 @@ fn still_preview_keeps_full_size_u16_conversion() {
   let bytes = png16(2, 1, ExtendedColorType::Rgba16, [0, 256, 32768, u16::MAX, u16::MAX, 0, 0, 0]);
   let preview = decode(&bytes).unwrap();
 
-  assert_eq!(preview.size, [2, 1]);
-  assert_eq!(preview.pixels, [Color32::from_rgb(0, 1, 128), Color32::TRANSPARENT]);
+  assert_eq!(size(&preview), [2, 1]);
+  assert_eq!(pixels(&preview), [[0, 1, 128, 255], TRANSPARENT]);
 }
 
 #[test]
 fn u16_thumbnail_keeps_legacy_boxes_at_nonintegral_ratios() {
   let source = ImageBuffer::from_fn(16, 1, |x, _| Rgb([if x == 8 { u16::MAX } else { 0 }, 0, 4000 * x as u16]));
   let bytes = png16(16, 1, ExtendedColorType::Rgb16, source.as_raw().iter().copied());
-  let expected = to_color_image(DynamicImage::ImageRgb16(source).thumbnail(14, 14).into_rgba8());
+  let expected = DynamicImage::ImageRgb16(source).thumbnail(14, 14).into_rgba8();
 
-  let preview = image_to_color_image(craft_image_codecs::decode(&bytes).unwrap(), 14).unwrap();
-  assert_eq!(preview.size, [14, 1]);
-  assert_eq!(preview.pixels, expected.pixels);
+  let preview = image_to_rgba(craft_image_codecs::decode(&bytes).unwrap(), 14).unwrap();
+  assert_eq!(size(&preview), [14, 1]);
+  assert_eq!(pixels(&preview), pixels(&expected));
 }
 
 #[test]
 fn u16_thumbnail_handles_a_large_averaging_region() {
   let bytes = png16(257, 257, ExtendedColorType::L16, std::iter::repeat_n(u16::MAX, 257 * 257));
-  let preview = image_to_color_image(craft_image_codecs::decode(&bytes).unwrap(), 1).unwrap();
+  let preview = image_to_rgba(craft_image_codecs::decode(&bytes).unwrap(), 1).unwrap();
 
-  assert_eq!(preview.size, [1, 1]);
-  assert_eq!(preview.pixels, [Color32::WHITE]);
+  assert_eq!(size(&preview), [1, 1]);
+  assert_eq!(pixels(&preview), [WHITE]);
 }
 
 fn png16(width: u32, height: u32, color: ExtendedColorType, samples: impl IntoIterator<Item = u16>) -> Vec<u8> {
@@ -74,7 +78,7 @@ fn static_png_jpeg_webp_gif_decode_and_downscale_parity() {
   for format in [Format::Png, Format::Jpeg, Format::WebP, Format::Gif] {
     let encoded = craft_image_codecs::encode(&src, format, &EncodeOptions::default()).unwrap();
     let decoded = decode(&encoded).expect("decode static format");
-    assert_eq!(decoded.size, [4, 2], "format={format:?}");
+    assert_eq!(size(&decoded), [4, 2], "format={format:?}");
     assert!(decode_frames(&encoded).is_none() || matches!(format, Format::Gif) && decode_frames(&encoded).is_none(), "single-frame should not animate");
   }
 
@@ -82,8 +86,8 @@ fn static_png_jpeg_webp_gif_decode_and_downscale_parity() {
   let large = Image::from_raw(large_w, 200, ChannelLayout::Rgba, SampleType::U8, vec![128; (large_w as usize) * 200 * 4]).unwrap();
   let large_png = craft_image_codecs::encode(&large, Format::Png, &EncodeOptions::default()).unwrap();
   let downscaled = decode(&large_png).expect("downscale large png");
-  assert_eq!(downscaled.size[0], MAX_DECODED_SIDE as usize);
-  assert!(downscaled.size[1] < 200);
+  assert_eq!(downscaled.width() as usize, MAX_DECODED_SIDE as usize);
+  assert!(downscaled.height() < 200);
 }
 
 fn encode_animated_gif(width: u32, height: u32, delays_ms: &[u32]) -> Vec<u8> {
@@ -106,7 +110,7 @@ fn animated_gif_timing_subsampling_and_thumbnail_parity() {
   let gif = encode_animated_gif(ANIMATED_SIDE * 2, ANIMATED_SIDE, &[0, 10, 50]);
   let frames = decode_frames(&gif).expect("animated gif frames");
   assert_eq!(frames.len(), 3);
-  assert_eq!(frames[0].0.size, [ANIMATED_SIDE as usize, (ANIMATED_SIDE / 2) as usize]);
+  assert_eq!(size(&frames[0].0), [ANIMATED_SIDE as usize, (ANIMATED_SIDE / 2) as usize]);
   assert!((frames[0].1 - 0.1).abs() < 1e-4);
   assert!((frames[1].1 - 0.1).abs() < 1e-4);
   assert!((frames[2].1 - 0.05).abs() < 1e-4);
@@ -164,7 +168,16 @@ fn animated_webp_timing_and_thumbnail_parity() {
   let webp = encode_animated_webp(ANIMATED_SIDE * 2, ANIMATED_SIDE, &[30, 80]);
   let frames = decode_frames(&webp).expect("animated webp frames");
   assert_eq!(frames.len(), 2);
-  assert_eq!(frames[0].0.size, [ANIMATED_SIDE as usize, (ANIMATED_SIDE / 2) as usize]);
+  assert_eq!(size(&frames[0].0), [ANIMATED_SIDE as usize, (ANIMATED_SIDE / 2) as usize]);
   assert!((frames[0].1 - 0.03).abs() < 1e-4);
   assert!((frames[1].1 - 0.08).abs() < 1e-4);
+}
+
+fn size(image: &RgbaImage) -> [usize; 2] {
+  [image.width() as usize, image.height() as usize]
+}
+
+/// The pixels with fully transparent ones normalised, as a premultiplied texture would see them.
+fn pixels(image: &RgbaImage) -> Vec<[u8; 4]> {
+  image.pixels().map(|p| if p.0[3] == 0 { TRANSPARENT } else { p.0 }).collect()
 }

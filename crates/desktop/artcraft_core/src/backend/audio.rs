@@ -13,6 +13,8 @@ use log::warn;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use tokio::sync::Semaphore;
 
+use crate::repaint::RepaintHandle;
+
 /// The webapp's reference preview volume.
 const PREVIEW_VOLUME: f32 = 0.2;
 /// Peaks kept per waveform (resampled to however many bars are drawn).
@@ -25,6 +27,7 @@ const MAX_CONCURRENT_WAVEFORMS: usize = 2;
 pub struct AudioPlayer {
   rt: tokio::runtime::Handle,
   http: reqwest::Client,
+  repaint: RepaintHandle,
   /// Opened on first play (and kept: closing it would stop the sound).
   output: Option<(OutputStream, OutputStreamHandle)>,
   sink: Option<Sink>,
@@ -77,35 +80,35 @@ enum Loaded {
 }
 
 impl AudioPlayer {
-  pub fn new(rt: tokio::runtime::Handle, http: reqwest::Client) -> Self {
+  pub fn new(rt: tokio::runtime::Handle, http: reqwest::Client, repaint: RepaintHandle) -> Self {
     let (tx, rx) = channel();
-    Self { rt, http, output: None, sink: None, current: None, tx, rx, waveforms: HashMap::new(), limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_WAVEFORMS)), track_volume: 1.0 }
+    Self { rt, http, repaint, output: None, sink: None, current: None, tx, rx, waveforms: HashMap::new(), limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_WAVEFORMS)), track_volume: 1.0 }
   }
 
   /// Starts a reference clip under `key`, or stops it if it's what's playing.
-  pub fn toggle(&mut self, ctx: &egui::Context, key: &str, url: &str) {
+  pub fn toggle(&mut self, key: &str, url: &str) {
     if self.is_playing(key) {
       self.stop();
     } else {
-      self.start(ctx, key, url, false, 0.0);
+      self.start(key, url, false, 0.0);
     }
   }
 
   /// Plays or pauses a feed track.
-  pub fn toggle_track(&mut self, ctx: &egui::Context, url: &str) {
+  pub fn toggle_track(&mut self, url: &str) {
     match (&self.sink, self.is_playing(url)) {
       (Some(sink), true) if sink.is_paused() => sink.play(),
       (Some(sink), true) => sink.pause(),
       // Still downloading: a second click cancels.
       (None, true) => self.stop(),
-      _ => self.start(ctx, url, url, true, 0.0),
+      _ => self.start(url, url, true, 0.0),
     }
   }
 
   /// Jumps a feed track to `secs` (starting it there if it isn't the current one).
-  pub fn seek_track(&mut self, ctx: &egui::Context, url: &str, secs: f32) {
+  pub fn seek_track(&mut self, url: &str, secs: f32) {
     if !self.is_playing(url) {
-      self.start(ctx, url, url, true, secs);
+      self.start(url, url, true, secs);
       return;
     }
     match &self.sink {
@@ -159,12 +162,12 @@ impl AudioPlayer {
 
   /// The waveform of the track at `url`, downloading and decoding it the first time it's asked
   /// for.
-  pub fn waveform(&mut self, ctx: &egui::Context, url: &str) -> WaveformLookup {
+  pub fn waveform(&mut self, url: &str) -> WaveformLookup {
     if let Some(lookup) = self.waveforms.get(url) {
       return lookup.clone();
     }
     self.waveforms.insert(url.to_owned(), WaveformLookup::Loading);
-    let (http, limiter, tx, ctx, url) = (self.http.clone(), self.limiter.clone(), self.tx.clone(), ctx.clone(), url.to_owned());
+    let (http, limiter, tx, ctx, url) = (self.http.clone(), self.limiter.clone(), self.tx.clone(), self.repaint.clone(), url.to_owned());
     self.rt.spawn(async move {
       let waveform = match limiter.acquire_owned().await {
         Ok(_permit) => match download(&http, &url).await {
@@ -212,10 +215,10 @@ impl AudioPlayer {
     error
   }
 
-  fn start(&mut self, ctx: &egui::Context, key: &str, url: &str, track: bool, start_at: f32) {
+  fn start(&mut self, key: &str, url: &str, track: bool, start_at: f32) {
     self.stop();
     self.current = Some(Clip { key: key.to_owned(), track, start_at });
-    let (http, tx, ctx, key, url) = (self.http.clone(), self.tx.clone(), ctx.clone(), key.to_owned(), url.to_owned());
+    let (http, tx, ctx, key, url) = (self.http.clone(), self.tx.clone(), self.repaint.clone(), key.to_owned(), url.to_owned());
     self.rt.spawn(async move {
       let bytes = download(&http, &url).await;
       let _ = tx.send(Loaded::Clip { key, bytes });

@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Id, Mesh, Order, Rect, Ui, pos2, vec2};
 use serde_json::{Map, Value};
 
 use crate::backend::audio::AudioPlayer;
-use crate::backend::media_cache::MediaCache;
+use crate::backend::MediaCache;
 use crate::backend::{Backend, Modality, UploadedMedia};
 use crate::feed::grid::{self, FeedAction, FeedView, RatioCache, ViewMode};
 use crate::feed::store::FeedStore;
@@ -27,7 +27,6 @@ const BOX_BOTTOM: f32 = 16.0;
 
 /// The app services a page can use this frame.
 pub struct Env<'a> {
-  pub ctx: egui::Context,
   pub backend: &'a Backend,
   pub cache: &'a mut MediaCache,
   /// Plays reference clips and feed tracks.
@@ -266,7 +265,7 @@ pub fn upload_path(env: &mut Env<'_>, refs: &mut References, path: &Path, kind: 
     let key = format!("local://{}", item.id);
     match std::fs::read(path) {
       Ok(bytes) => {
-        env.cache.insert_bytes(&env.ctx, &key, Arc::from(bytes));
+        env.cache.insert_bytes(&key, Arc::from(bytes));
         item.preview = Some(key);
       },
       Err(err) => {
@@ -283,7 +282,7 @@ pub fn upload_path(env: &mut Env<'_>, refs: &mut References, path: &Path, kind: 
 pub fn upload_png(env: &mut Env<'_>, refs: &mut References, png: Vec<u8>, slot: ImageSlot) {
   let mut item = RefMedia::uploading(RefKind::Image, None);
   let key = format!("local://{}", item.id);
-  env.cache.insert_bytes(&env.ctx, &key, Arc::from(png.clone()));
+  env.cache.insert_bytes(&key, Arc::from(png.clone()));
   item.preview = Some(key);
   env.backend.upload_png(item.id, png);
   place(refs, item, slot);

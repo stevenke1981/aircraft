@@ -27,6 +27,11 @@ The workspace's default member is the Tauri app, so pass `-p artcraft_native`.
 
 ## Architecture
 
+Everything that is not egui lives in [`artcraft_core`](../crates/desktop/artcraft_core): the backend,
+session, providers, model catalog, feed store, prompt references, audio player and media cache.
+This crate re-exports it and adds the egui views, the repaint adapter, texture upload and the video
+player. The AcmeUI app (`artcraft-acme`) is a second view over the same core.
+
 | Module             | What it does                                                                   |
 |--------------------|--------------------------------------------------------------------------------|
 | `backend`          | Tokio runtime and every API call; results come back to the UI as `Event`s      |

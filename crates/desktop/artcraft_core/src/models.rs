@@ -2,7 +2,7 @@
 //! options show up without an app update); names, descriptions, families and typical durations
 //! are filled in here when the server doesn't say.
 
-use crate::feed::grid::ModelNames;
+use crate::feed::ModelNames;
 use crate::feed::types::MediaKind;
 
 /// Default models (`defaultModelForPage.ts`).

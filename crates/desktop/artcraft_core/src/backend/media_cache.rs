@@ -1,9 +1,9 @@
-//! Images shown in the UI: CDN thumbnails, animated video previews and local previews, as GPU
-//! textures.
+//! Images shown in the UI: CDN thumbnails, animated video previews and local previews.
 //!
-//! Downloads run on the tokio runtime (a few at a time) and decode off the UI thread; the UI
-//! uploads finished images in [`MediaCache::poll`]. Textures nobody has drawn for a while are
-//! dropped once the cache grows past its budget, so long feeds don't hold every image forever.
+//! Downloads run on the tokio runtime (a few at a time) and decode off the UI thread into
+//! [`RgbaImage`]s; the UI turns finished images into its own textures (`T`) in
+//! [`MediaCache::poll`]. Textures nobody has drawn for a while are dropped once the cache grows
+//! past its budget, so long feeds don't hold every image forever.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,10 +11,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use craft_image_codecs::{ChannelLayout, DecodeOptions, Format, Image, SampleType};
-use egui::{ColorImage, TextureHandle, TextureOptions};
+use image::RgbaImage;
 use log::warn;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+
+use crate::repaint::RepaintHandle;
 
 #[cfg(test)]
 mod tests;
@@ -32,34 +34,36 @@ const SOFT_CAPACITY: usize = 160;
 const EVICT_AFTER_FRAMES: u64 = 600;
 const EVICT_ANIMATED_AFTER_FRAMES: u64 = 120;
 
-pub struct MediaCache {
+/// The cache, generic over the UI's texture handle `T` (cheap to clone).
+pub struct MediaCache<T> {
   rt: Handle,
   http: reqwest::Client,
+  repaint: RepaintHandle,
   limiter: Arc<Semaphore>,
   tx: Sender<Loaded>,
   rx: Receiver<Loaded>,
-  entries: HashMap<String, Entry>,
+  entries: HashMap<String, Entry<T>>,
   frame: u64,
 }
 
 /// What [`MediaCache::get`] knows about an image.
-pub enum Lookup {
+pub enum Lookup<T> {
   Loading,
-  Ready(TextureHandle),
+  Ready(T),
   Failed,
 }
 
-enum Entry {
+enum Entry<T> {
   Loading {
     last_used: u64,
   },
   Ready {
-    texture: TextureHandle,
+    texture: T,
     last_used: u64,
   },
   /// Frames with how long each shows (seconds), and their total.
   Animated {
-    frames: Vec<(TextureHandle, f32)>,
+    frames: Vec<(T, f32)>,
     total: f32,
     last_used: u64,
   },
@@ -72,43 +76,44 @@ struct Loaded {
 }
 
 enum Decoded {
-  Still(ColorImage),
-  Frames(Vec<(ColorImage, f32)>),
+  Still(RgbaImage),
+  Frames(Vec<(RgbaImage, f32)>),
 }
 
-impl MediaCache {
-  pub fn new(rt: Handle, http: reqwest::Client) -> Self {
+impl<T: Clone> MediaCache<T> {
+  pub fn new(rt: Handle, http: reqwest::Client, repaint: RepaintHandle) -> Self {
     let (tx, rx) = channel();
-    Self { rt, http, limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)), tx, rx, entries: HashMap::new(), frame: 0 }
+    Self { rt, http, repaint, limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)), tx, rx, entries: HashMap::new(), frame: 0 }
   }
 
   /// The texture for `url`, starting its download the first time it's asked for.
-  pub fn get(&mut self, ctx: &egui::Context, url: &str) -> Lookup {
-    self.lookup(ctx, url, url, false)
+  pub fn get(&mut self, url: &str) -> Lookup<T> {
+    self.lookup(url, url, false, 0.0)
   }
 
-  /// The current frame of an animated image (a video's animated preview); still images come
-  /// back as they are.
-  pub fn get_animated(&mut self, ctx: &egui::Context, url: &str) -> Lookup {
-    self.lookup(ctx, &format!("anim:{url}"), url, true)
+  /// The current frame of an animated image (a video's animated preview) at `time` seconds;
+  /// still images come back as they are.
+  pub fn get_animated(&mut self, url: &str, time: f64) -> Lookup<T> {
+    self.lookup(&format!("anim:{url}"), url, true, time)
   }
 
   /// Decodes `bytes` off the UI thread and registers the result under `key`.
-  pub fn insert_bytes(&mut self, ctx: &egui::Context, key: &str, bytes: Arc<[u8]>) {
+  pub fn insert_bytes(&mut self, key: &str, bytes: Arc<[u8]>) {
     if self.entries.contains_key(key) {
       return;
     }
     self.entries.insert(key.to_owned(), Entry::Loading { last_used: self.frame });
-    let (tx, ctx, key) = (self.tx.clone(), ctx.clone(), key.to_owned());
+    let (tx, repaint, key) = (self.tx.clone(), self.repaint.clone(), key.to_owned());
     self.rt.spawn_blocking(move || {
       let decoded = decode(&bytes).map(Decoded::Still);
       let _ = tx.send(Loaded { key, decoded });
-      ctx.request_repaint();
+      repaint.request_repaint();
     });
   }
 
-  /// Uploads finished downloads and evicts stale textures. Call once per frame.
-  pub fn poll(&mut self, ctx: &egui::Context) {
+  /// Turns finished downloads into textures with `upload(name, image)` and evicts stale ones.
+  /// Call once per frame.
+  pub fn poll(&mut self, mut upload: impl FnMut(&str, RgbaImage) -> T) {
     self.frame += 1;
     while let Ok(Loaded { key, decoded }) = self.rx.try_recv() {
       // Dropped while loading (evicted): don't resurrect it.
@@ -116,10 +121,10 @@ impl MediaCache {
         continue;
       };
       *entry = match decoded {
-        Some(Decoded::Still(image)) => Entry::Ready { texture: ctx.load_texture(&key, image, TextureOptions::LINEAR), last_used: self.frame },
+        Some(Decoded::Still(image)) => Entry::Ready { texture: upload(&key, image), last_used: self.frame },
         Some(Decoded::Frames(frames)) => {
           let total = frames.iter().map(|(_, d)| d).sum();
-          let frames = frames.into_iter().enumerate().map(|(i, (img, d))| (ctx.load_texture(format!("{key}#{i}"), img, TextureOptions::LINEAR), d)).collect();
+          let frames = frames.into_iter().enumerate().map(|(i, (img, d))| (upload(&format!("{key}#{i}"), img), d)).collect();
           Entry::Animated { frames, total, last_used: self.frame }
         },
         None => Entry::Failed,
@@ -134,7 +139,7 @@ impl MediaCache {
     });
   }
 
-  fn lookup(&mut self, ctx: &egui::Context, key: &str, url: &str, animated: bool) -> Lookup {
+  fn lookup(&mut self, key: &str, url: &str, animated: bool, time: f64) -> Lookup<T> {
     let frame = self.frame;
     match self.entries.get_mut(key) {
       Some(Entry::Ready { texture, last_used }) => {
@@ -143,7 +148,7 @@ impl MediaCache {
       },
       Some(Entry::Animated { frames, total, last_used }) => {
         *last_used = frame;
-        let t = (ctx.input(|i| i.time) as f32).rem_euclid(total.max(0.01));
+        let t = (time as f32).rem_euclid(total.max(0.01));
         let (mut acc, mut index) = (0.0, frames.len() - 1);
         for (i, (_, d)) in frames.iter().enumerate() {
           acc += d;
@@ -152,7 +157,7 @@ impl MediaCache {
             break;
           }
         }
-        ctx.request_repaint_after(Duration::from_secs_f32((acc - t).max(0.01)));
+        self.repaint.request_repaint_after(Duration::from_secs_f32((acc - t).max(0.01)));
         Lookup::Ready(frames[index].0.clone())
       },
       Some(Entry::Loading { last_used }) => {
@@ -162,21 +167,21 @@ impl MediaCache {
       Some(Entry::Failed) => Lookup::Failed,
       None => {
         self.entries.insert(key.to_owned(), Entry::Loading { last_used: frame });
-        self.spawn_download(ctx, key.to_owned(), url.to_owned(), animated);
+        self.spawn_download(key.to_owned(), url.to_owned(), animated);
         Lookup::Loading
       },
     }
   }
 
-  fn spawn_download(&self, ctx: &egui::Context, key: String, url: String, animated: bool) {
-    let (http, limiter, tx, ctx) = (self.http.clone(), self.limiter.clone(), self.tx.clone(), ctx.clone());
+  fn spawn_download(&self, key: String, url: String, animated: bool) {
+    let (http, limiter, tx, repaint) = (self.http.clone(), self.limiter.clone(), self.tx.clone(), self.repaint.clone());
     self.rt.spawn(async move {
       let decoded = match limiter.acquire_owned().await {
         Ok(_permit) => download(&http, &url, animated).await,
         Err(_) => None,
       };
       let _ = tx.send(Loaded { key, decoded });
-      ctx.request_repaint();
+      repaint.request_repaint();
     });
   }
 }
@@ -193,7 +198,7 @@ async fn download(http: &reqwest::Client, url: &str, animated: bool) -> Option<D
   tokio::task::spawn_blocking(move || if animated { decode_frames(&bytes).map(Decoded::Frames).or_else(|| decode(&bytes).map(Decoded::Still)) } else { decode(&bytes).map(Decoded::Still) }).await.ok().flatten()
 }
 
-fn decode(bytes: &[u8]) -> Option<ColorImage> {
+fn decode(bytes: &[u8]) -> Option<RgbaImage> {
   let image = match craft_image_codecs::decode(bytes) {
     Ok(image) => image,
     Err(err) => {
@@ -201,12 +206,12 @@ fn decode(bytes: &[u8]) -> Option<ColorImage> {
       return None;
     },
   };
-  image_to_color_image(image, MAX_DECODED_SIDE)
+  image_to_rgba(image, MAX_DECODED_SIDE)
 }
 
 /// The frames of an animated GIF or WebP (subsampled to the budget), or `None` when it isn't
 /// animated.
-fn decode_frames(bytes: &[u8]) -> Option<Vec<(ColorImage, f32)>> {
+fn decode_frames(bytes: &[u8]) -> Option<Vec<(RgbaImage, f32)>> {
   let opts = DecodeOptions::default();
   let frames = match craft_image_codecs::detect(bytes)? {
     Format::Gif => craft_image_codecs::decode_gif_frames(bytes, &opts).ok()?,
@@ -235,20 +240,19 @@ fn decode_frames(bytes: &[u8]) -> Option<Vec<(ColorImage, f32)>> {
     let secs = delay_ms as f32 / 1000.0;
     // Some encoders write 0 ms delays; browsers treat those as ~100 ms.
     let delay = if secs < 0.02 { 0.1 * count as f32 } else { secs };
-    out.push((image_to_color_image(first.image, ANIMATED_SIDE)?, delay));
+    out.push((image_to_rgba(first.image, ANIMATED_SIDE)?, delay));
   }
   Some(out)
 }
 
-fn image_to_color_image(mut image: Image, max_side: u32) -> Option<ColorImage> {
+fn image_to_rgba(mut image: Image, max_side: u32) -> Option<RgbaImage> {
   if image.width().max(image.height()) > max_side && image.sample_type() == SampleType::U16 && matches!(image.layout(), ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba) {
     image = thumbnail_u16(&image, max_side)?;
   }
   let (w, h) = image.dimensions();
   let rgba_bytes = if image.layout() == ChannelLayout::Rgba && image.sample_type() == SampleType::U8 { image.into_data() } else { image.to_rgba8() };
-  let rgba = image::RgbaImage::from_raw(w, h, rgba_bytes)?;
-  let rgba = if w.max(h) > max_side { image::DynamicImage::ImageRgba8(rgba).thumbnail(max_side, max_side).into_rgba8() } else { rgba };
-  Some(to_color_image(rgba))
+  let rgba = RgbaImage::from_raw(w, h, rgba_bytes)?;
+  Some(if w.max(h) > max_side { image::DynamicImage::ImageRgba8(rgba).thumbnail(max_side, max_side).into_rgba8() } else { rgba })
 }
 
 /// Keep the original 16-bit sample precision while averaging each source rectangle.
@@ -302,9 +306,4 @@ fn thumbnail_u16(image: &Image, max_side: u32) -> Option<Image> {
     }
   }
   Image::from_raw(nw, nh, layout, SampleType::U16, data).ok()
-}
-
-fn to_color_image(rgba: image::RgbaImage) -> ColorImage {
-  let size = [rgba.width() as usize, rgba.height() as usize];
-  ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
 }

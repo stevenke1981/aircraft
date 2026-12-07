@@ -5,7 +5,7 @@ use egui::emath::Rot2;
 use egui::load::SizedTexture;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
-use crate::backend::media_cache::{Lookup, MediaCache};
+use crate::backend::{Lookup, MediaCache};
 use crate::prompt_box::refs::{ImageSlot, RefKind, RefMedia, RefStatus, References};
 use crate::theme;
 use crate::ui::icons::{self, Icon};
@@ -297,7 +297,7 @@ fn paint_card(ui: &Ui, painter: &egui::Painter, rect: Rect, tilt: f32, item: &Re
   let rot = Rot2::from_angle(tilt.to_radians());
   let corners = rotated_corners(rect, rot);
   painter.add(Shape::convex_polygon(corners.to_vec(), theme::fade(theme::CONTROLS, 0.95), Stroke::NONE));
-  let texture = item.preview.as_deref().and_then(|key| match cache.get(ui.ctx(), key) {
+  let texture = item.preview.as_deref().and_then(|key| match cache.get(key) {
     Lookup::Ready(t) => Some(t),
     _ => None,
   });

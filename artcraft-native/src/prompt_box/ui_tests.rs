@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
-use crate::backend::media_cache::MediaCache;
+use crate::backend::MediaCache;
 use crate::models::ModelInfo;
 use crate::pages::toolbar;
 use crate::prompt_box::deck::DeckLimits;
@@ -31,7 +31,7 @@ struct State {
 
 fn state() -> State {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-  let cache = MediaCache::new(rt.handle().clone(), reqwest::Client::new());
+  let cache = MediaCache::new(rt.handle().clone(), reqwest::Client::new(), std::sync::Arc::new(artcraft_core::repaint::NoRepaint));
   let model = ModelInfo { id: "nano_banana_pro".into(), name: "Nano Banana Pro".into(), aspect_ratios: vec!["square".into(), "wide_sixteen_by_nine".into()], image_refs_max: 4, batch_default: 1, ..Default::default() };
   State { _rt: rt, cache, prompt: String::new(), refs: References::default(), box_state: PromptBoxState::default(), model, aspect: "square".into(), enter_to_generate: false, with_mentions: false, actions: Vec::new(), fonts_ready: false }
 }

@@ -5,7 +5,7 @@
 mod app;
 mod backend;
 mod feed;
-mod models;
+use artcraft_core::models;
 mod overlays;
 mod pages;
 mod prompt_box;

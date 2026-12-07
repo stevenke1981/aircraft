@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Id, Mesh, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::backend::audio::AudioPlayer;
-use crate::backend::media_cache::{Lookup, MediaCache};
+use crate::backend::{Lookup, MediaCache};
+use crate::feed::ModelNames;
 use crate::feed::types::{FailedJob, FeedItem, MediaKind, PendingJob, pending_status, time_ago};
 use crate::theme;
 use crate::ui::icons::{self, Icon};
@@ -41,12 +42,6 @@ pub enum FeedAction {
   DismissFailed(String),
   ToggleSelect(String),
   LoadMore,
-}
-
-/// Looks up a model's display name and maker for the cards' model chip.
-pub trait ModelNames {
-  fn display_name(&self, model_id: &str) -> String;
-  fn creator(&self, model_id: &str) -> String;
 }
 
 pub struct FeedView<'a> {
@@ -202,7 +197,7 @@ fn pending_card(ui: &mut Ui, rect: Rect, job: &PendingJob, now: i64, names: &dyn
 
 fn failed_card(ui: &mut Ui, id: Id, rect: Rect, job: &FailedJob, cache: &mut MediaCache, names: &dyn ModelNames, actions: &mut Vec<FeedAction>) {
   ui.painter().rect_filled(rect, theme::RADIUS, Color32::from_rgba_unmultiplied(239, 68, 68, 26));
-  if let Some(Lookup::Ready(t)) = job.ref_image.as_deref().map(|u| cache.get(ui.ctx(), u)) {
+  if let Some(Lookup::Ready(t)) = job.ref_image.as_deref().map(|u| cache.get(u)) {
     egui::Image::new(&t).uv(crate::prompt_box::deck::cover_uv(t.size_vec2())).tint(theme::fade(Color32::WHITE, 0.1)).paint_at(ui, rect);
   }
   let c = rect.center() - vec2(0.0, 20.0);
@@ -301,10 +296,10 @@ fn item_card(ui: &mut Ui, view: &FeedView<'_>, rect: Rect, item: &FeedItem, cach
 fn visual_face(ui: &mut Ui, view: &FeedView<'_>, rect: Rect, item: &FeedItem, cache: &mut MediaCache, ratios: &mut RatioCache) {
   ui.painter().rect_filled(rect, theme::RADIUS, theme::fade(theme::CONTROLS, 0.4));
   // Videos play their animated preview when previews are on (the still shows while it loads).
-  let animated = item.animated.as_deref().filter(|_| view.autoplay && item.kind == MediaKind::Video).map(|u| cache.get_animated(ui.ctx(), u));
+  let animated = item.animated.as_deref().filter(|_| view.autoplay && item.kind == MediaKind::Video).map(|u| cache.get_animated(u, ui.input(|i| i.time)));
   let lookup = match animated {
     Some(Lookup::Ready(t)) => Some(Lookup::Ready(t)),
-    _ => item.thumbnail.as_deref().map(|u| cache.get(ui.ctx(), u)),
+    _ => item.thumbnail.as_deref().map(|u| cache.get(u)),
   };
   match lookup {
     Some(Lookup::Ready(t)) => {
@@ -438,7 +433,7 @@ fn item_row(ui: &mut Ui, view: &FeedView<'_>, rect: Rect, item: &FeedItem, cache
   let is_audio = item.kind == MediaKind::Audio;
   if is_audio {
     waveform::music_tile(ui, thumb, false);
-  } else if let Some(Lookup::Ready(t)) = item.thumbnail.as_deref().map(|u| cache.get(ui.ctx(), u)) {
+  } else if let Some(Lookup::Ready(t)) = item.thumbnail.as_deref().map(|u| cache.get(u)) {
     egui::Image::new(&t).uv(crate::prompt_box::deck::cover_uv(t.size_vec2())).corner_radius(theme::RADIUS).paint_at(ui, thumb);
   }
   if view.selected.contains(&item.token) {

@@ -8,10 +8,10 @@ use egui::{Id, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::audio::AudioPlayer;
-use crate::backend::media_cache::MediaCache;
+use crate::backend::MediaCache;
 use crate::backend::wire::{Prompt, SessionUser};
 use crate::backend::providers::Provider;
-use crate::backend::{Backend, Event, Modality, SHARE_URL_BASE};
+use crate::backend::{Backend, Event, Modality, SHARE_URL_BASE, poll_media, repaint_handle};
 use crate::feed::grid::{RatioCache, ViewMode};
 use crate::feed::store::{FeedNotice, FeedStore};
 use crate::feed::types::{FeedItem, MediaKind};
@@ -36,8 +36,8 @@ use crate::ui::{creator_icons, widgets, window};
 /// Builds the page environment from the app's fields (disjoint borrows, so pages can be
 /// borrowed mutably alongside it).
 macro_rules! env {
-  ($app:ident, $ctx:expr) => {
-    Env { ctx: $ctx.clone(), backend: &$app.backend, cache: &mut $app.cache, audio: &mut $app.player, toasts: &mut $app.toasts, catalog: &$app.catalog, signed_in: $app.user.is_some(), enter_to_generate: $app.enter_to_generate, view_mode: $app.view_mode, autoplay: $app.autoplay, ratios: &mut $app.ratios, prompts: &$app.prompts, requests: &mut $app.requests, characters: &$app.characters }
+  ($app:ident) => {
+    Env { backend: &$app.backend, cache: &mut $app.cache, audio: &mut $app.player, toasts: &mut $app.toasts, catalog: &$app.catalog, signed_in: $app.user.is_some(), enter_to_generate: $app.enter_to_generate, view_mode: $app.view_mode, autoplay: $app.autoplay, ratios: &mut $app.ratios, prompts: &$app.prompts, requests: &mut $app.requests, characters: &$app.characters }
   };
 }
 
@@ -125,9 +125,9 @@ impl ArtcraftApp {
     if let Some(page) = std::env::var("ARTCRAFT_PAGE").ok().and_then(|p| Page::from_slug(&p)) {
       saved.page = page;
     }
-    let backend = Backend::new(cc.egui_ctx.clone());
-    let cache = MediaCache::new(backend.runtime(), backend.http());
-    let player = AudioPlayer::new(backend.runtime(), backend.http());
+    let backend = Backend::new(repaint_handle(&cc.egui_ctx));
+    let cache = MediaCache::new(backend.runtime(), backend.http(), repaint_handle(&cc.egui_ctx));
+    let player = AudioPlayer::new(backend.runtime(), backend.http(), repaint_handle(&cc.egui_ctx));
     for modality in MODALITIES {
       backend.load_models(modality);
     }
@@ -204,7 +204,7 @@ impl ArtcraftApp {
         }
       },
       Event::Enqueued { modality, job_tokens, meta } => {
-        let mut env = env!(self, ctx);
+        let mut env = env!(self);
         match modality {
           Modality::Image => self.image.on_enqueued(&mut env, &job_tokens, &meta),
           Modality::Video => self.video.on_enqueued(&mut env, &job_tokens, &meta),
@@ -213,7 +213,7 @@ impl ArtcraftApp {
         self.next_poll = ctx.input(|i| i.time) + 2.0;
       },
       Event::EnqueueFailed { modality, message, status } => {
-        let mut env = env!(self, ctx);
+        let mut env = env!(self);
         match modality {
           Modality::Image => self.image.on_enqueue_failed(&mut env, &message),
           Modality::Video => self.video.on_enqueue_failed(&mut env, &message),
@@ -238,7 +238,7 @@ impl ArtcraftApp {
             self.audio.check_durations(&mut self.toasts, ref_id);
           }
         } else if common::apply_upload(&mut self.toasts, &mut self.video.refs, ref_id, result) {
-          let mut env = env!(self, ctx);
+          let mut env = env!(self);
           self.video.check_durations(&mut env, ref_id);
         }
       },
@@ -407,7 +407,7 @@ impl ArtcraftApp {
       },
       AppRequest::Download(tokens) => self.download(&tokens),
       AppRequest::Preview(url) => self.preview = Some(url),
-      AppRequest::ToggleAudio { ref_id, url } => self.player.toggle(ctx, &format!("ref:{ref_id}"), &url),
+      AppRequest::ToggleAudio { ref_id, url } => self.player.toggle(&format!("ref:{ref_id}"), &url),
       AppRequest::OpenCharacters => {
         if self.user.is_none() {
           self.open_login();
@@ -613,7 +613,6 @@ impl ArtcraftApp {
   /// The content panel: inset from the window edges with rounded corners, its header on top
   /// and the page below.
   fn page_ui(&mut self, ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
     let gap = shell::PANEL_GAP;
     let margin = egui::Margin { left: if self.sidebar_open { 0 } else { gap }, right: gap, top: 0, bottom: gap };
     // Only feeds with videos offer the preview autoplay toggle.
@@ -628,7 +627,7 @@ impl ArtcraftApp {
           header_action = shell::page_header(ui, self.page, toggles);
         });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-          let mut env = env!(self, ctx);
+          let mut env = env!(self);
           match self.page {
             Page::Home => open_page = other::home(ui, env.signed_in, env.requests),
             Page::CreateImage => self.image.ui(ui, &mut env),
@@ -790,8 +789,8 @@ impl ArtcraftApp {
     if let Some(url) = self.preview.clone() {
       let close = widgets::modal(ctx, Id::new("preview"), (ctx.content_rect().width() * 0.9).min(1100.0), |ui| {
         let bounds = egui::vec2(ui.available_width(), ctx.content_rect().height() * 0.8);
-        match self.cache.get(ctx, &url) {
-          crate::backend::media_cache::Lookup::Ready(t) => {
+        match self.cache.get(&url) {
+          crate::backend::Lookup::Ready(t) => {
             let size = fit_inside(t.size_vec2(), bounds);
             ui.vertical_centered(|ui| ui.add(egui::Image::new(&t).fit_to_exact_size(size)));
           },
@@ -870,7 +869,7 @@ impl eframe::App for ArtcraftApp {
 
   fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
     let ctx = ui.ctx().clone();
-    self.cache.poll(&ctx);
+    poll_media(&mut self.cache, &ctx);
     if let Some(err) = self.player.poll() {
       self.toasts.error(err);
     }

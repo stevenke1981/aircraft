@@ -10,6 +10,8 @@ name = "artcraft-native"
 path = "src/main.rs"
 
 [dependencies]
+# The UI-agnostic core (backend, catalog, feed store, media cache) shared with artcraft-acme.
+artcraft_core = { path = "../crates/desktop/artcraft_core" }
 # Internal (Tauri-free) API crates shared with the Tauri app.
 artcraft_api_defs.workspace = true
 artcraft_client.workspace = true

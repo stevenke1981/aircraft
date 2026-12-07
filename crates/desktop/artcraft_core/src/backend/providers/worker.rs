@@ -35,6 +35,7 @@ use super::accounts::ProviderAccounts;
 use super::jobs::{JobStore, ProviderJob};
 use crate::backend::Event;
 use crate::backend::session::Credentials;
+use crate::repaint::RepaintHandle;
 
 /// How often jobs are checked (fal's poll interval).
 const TICK: Duration = Duration::from_secs(2);
@@ -55,7 +56,7 @@ pub struct Worker {
   pub accounts: ProviderAccounts,
   pub jobs: JobStore,
   pub tx: Sender<Event>,
-  pub ctx: egui::Context,
+  pub ctx: RepaintHandle,
 }
 
 /// Where a job's results come from.

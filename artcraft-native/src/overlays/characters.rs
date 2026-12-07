@@ -7,7 +7,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::backend::UploadedMedia;
-use crate::backend::media_cache::{Lookup, MediaCache};
+use crate::backend::{Lookup, MediaCache};
 use crate::backend::wire::Character;
 use crate::prompt_box::deck::cover_uv;
 use crate::prompt_box::refs::{RefKind, RefMedia, RefStatus};
@@ -265,7 +265,7 @@ impl CharactersModal {
               Ok(bytes) => {
                 let mut img = RefMedia::uploading(RefKind::Image, None);
                 let key = format!("local://{}", img.id);
-                cache.insert_bytes(ui.ctx(), &key, Arc::from(bytes));
+                cache.insert_bytes(&key, Arc::from(bytes));
                 img.preview = Some(key);
                 actions.push(CharactersAction::Upload { ref_id: img.id, path });
                 self.image = Some(img);
@@ -318,7 +318,7 @@ fn input_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) {
 
 fn thumbnail(ui: &Ui, rect: Rect, url: Option<&str>, cache: &mut MediaCache) {
   ui.painter().rect_filled(rect, theme::RADIUS, theme::WASH);
-  match url.map(|u| cache.get(ui.ctx(), u)) {
+  match url.map(|u| cache.get(u)) {
     Some(Lookup::Ready(t)) => {
       egui::Image::new(&t).uv(cover_uv(t.size_vec2())).corner_radius(theme::RADIUS).paint_at(ui, rect);
     },
@@ -355,7 +355,7 @@ mod tests {
 
   fn harness() -> Harness<'static, State> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    let cache = MediaCache::new(rt.handle().clone(), reqwest::Client::new());
+    let cache = MediaCache::new(rt.handle().clone(), reqwest::Client::new(), std::sync::Arc::new(artcraft_core::repaint::NoRepaint));
     let characters = vec![Character { token: "c1".into(), name: "Mira".into(), ..Default::default() }];
     let state = State { _rt: rt, cache, modal: CharactersModal::new(), characters, actions: Vec::new(), fonts_ready: false };
     let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 800.0)).build_ui_state(

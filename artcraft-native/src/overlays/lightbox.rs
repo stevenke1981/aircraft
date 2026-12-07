@@ -4,10 +4,10 @@
 use egui::{Align2, Color32, FontId, Id, Key, Rect, Sense, Ui, pos2, vec2};
 
 use crate::backend::audio::AudioPlayer;
-use crate::backend::media_cache::{Lookup, MediaCache};
+use crate::backend::{Lookup, MediaCache};
 use crate::backend::video::{self, VideoPlayer};
 use crate::backend::wire::Prompt;
-use crate::feed::grid::ModelNames;
+use crate::feed::ModelNames;
 use crate::feed::types::{FeedItem, MediaKind};
 use crate::theme;
 use crate::ui::icons::{self, Icon};
@@ -100,7 +100,7 @@ impl Lightbox {
       if self.player.as_ref().is_none_or(|p| p.url() != item.full_url) {
         self.player = Some(VideoPlayer::new(&item.full_url));
       }
-      let poster = match item.thumbnail.as_deref().map(|u| cache.get(ui.ctx(), u)) {
+      let poster = match item.thumbnail.as_deref().map(|u| cache.get(u)) {
         Some(Lookup::Ready(t)) => Some(t),
         _ => None,
       };
@@ -113,14 +113,14 @@ impl Lightbox {
     self.player = None;
     ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
     let url = if item.kind == MediaKind::Image { Some(item.full_url.as_str()) } else { item.thumbnail.as_deref() };
-    match url.map(|u| cache.get(ui.ctx(), u)) {
+    match url.map(|u| cache.get(u)) {
       Some(Lookup::Ready(texture)) => {
         let fit = fit_inside(texture.size_vec2(), rect.shrink(8.0).size());
         egui::Image::new(&texture).paint_at(ui, Rect::from_center_size(rect.center(), fit));
       },
       Some(Lookup::Loading) => {
         // Show the thumbnail while the full image loads.
-        if let Some(Lookup::Ready(t)) = item.thumbnail.as_deref().map(|u| cache.get(ui.ctx(), u)) {
+        if let Some(Lookup::Ready(t)) = item.thumbnail.as_deref().map(|u| cache.get(u)) {
           let fit = fit_inside(t.size_vec2(), rect.shrink(8.0).size());
           egui::Image::new(&t).paint_at(ui, Rect::from_center_size(rect.center(), fit));
         }
@@ -234,7 +234,7 @@ impl Lightbox {
         ui.label(egui::RichText::new(format!("{d:.1}s")).size(12.5));
       });
     }
-    if let Some(Lookup::Ready(t)) = (item.kind == MediaKind::Image).then(|| cache.get(ui.ctx(), &item.full_url)) {
+    if let Some(Lookup::Ready(t)) = (item.kind == MediaKind::Image).then(|| cache.get(&item.full_url)) {
       let s = t.size();
       info_row(ui, "Size", |ui| {
         ui.label(egui::RichText::new(format!("{} \u{d7} {}", s[0], s[1])).size(12.5));

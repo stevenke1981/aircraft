@@ -1,0 +1,35 @@
+[package]
+name = "artcraft_core"
+description = "UI-agnostic ArtCraft desktop core: API backend, session, providers, model catalog, feed store and media cache, shared by the native apps"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Internal (Tauri-free) API crates.
+artcraft_api_defs.workspace = true
+artcraft_client.workspace = true
+artcraft_router.workspace = true
+cookie_store_wrapper.workspace = true
+enums.workspace = true
+fal_client.workspace = true
+midjourney_client.workspace = true
+tokens.workspace = true
+
+# External
+anyhow.workspace = true
+chrono.workspace = true
+cookie.workspace = true
+craft-image-codecs.workspace = true
+directories = "6.0.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+log.workspace = true
+open = "5"
+reqwest = { workspace = true, features = ["multipart"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs"] }
+url.workspace = true
+uuid = { workspace = true, features = ["v4"] }

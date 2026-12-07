@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use egui::{Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 
-use crate::backend::media_cache::{Lookup, MediaCache};
+use crate::backend::{Lookup, MediaCache};
 use crate::backend::wire::MediaFile;
 use crate::feed::types::MediaKind;
 use crate::prompt_box::deck::cover_uv;
@@ -162,7 +162,7 @@ fn tile_ui(ui: &mut egui::Ui, rect: Rect, item: &MediaFile, kind: RefKind, attac
   let resp = ui.interact(rect, Id::new(("picker-tile", &item.token)), if attached { Sense::hover() } else { Sense::click() });
   let p = ui.painter();
   p.rect_filled(rect, 0.0, theme::fade(theme::CONTROLS, 0.6));
-  match item.thumbnail(256).map(|u| cache.get(ui.ctx(), &u)) {
+  match item.thumbnail(256).map(|u| cache.get(&u)) {
     Some(Lookup::Ready(t)) => {
       let image = egui::Image::new(&t).uv(cover_uv(t.size_vec2()));
       let image = if attached { image.tint(Color32::from_gray(90)) } else { image };
