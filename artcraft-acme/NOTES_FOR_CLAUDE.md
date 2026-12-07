@@ -1,49 +1,50 @@
-# ArtCraft Acme Phase 1 交接
+# ArtCraft Acme Phase 2 交接
 
-## 完成項目
+## 交付內容
 
-- `artcraft_acme` 是 Rust 桌面程式，以 AcmeUI-Native `9f5254a` 的元件樹、版面配置和 wgpu renderer 呈現。視窗有原版風格的自訂標題列、分組側欄、麵包屑和歷史紀錄工具列。Home、Library 和其他工具可從側欄切換。Library、登入和桌面工具的可用範圍在介面上有明確提示。
-- Image、Video、Audio 共用 prompt editor、model picker 和 Generate。Image、Video 可選比例、解析度和數量。Audio 可選格式、取樣率和數量。三頁各自保留工作階段草稿。`src/view_model.rs` 定義 `CreationViewModel`，`src/mock.rs` 提供目錄和模擬結果。
-- 共用控制項、圖示和可關閉的 toast 採用原版近黑色階、white/15 細線、3 px 控制項圓角、品牌藍及工作區既有的 Archivo、Inter、Geist Mono。實際鍵盤焦點、選單選取狀態和多行文字的值與選取範圍由 AccessKit 發布到 Windows UI Automation。
-- AcmeUI 的固定版本缺少視窗層的 AccessKit 接線及載入內嵌字型的 API。本階段以 `src/window.rs` 的 winit host 掛上 AccessKit adapter，並透過 AcmeUI 同樣使用的 Cosmic Text 註冊字型。視窗初始大小依主螢幕與 DPI 調整。960×640 邏輯像素下，開啟選單時空白狀態提示縮成一行，保留所有編輯器控制項。
+- `18201c6` 新增 `artcraft_core` 目錄轉接與工作區狀態。以核心的模型選項組成 Image、Video、Audio 的估價與生成請求，透過請求鍵忽略過期報價。工作輪詢使用 `FeedStore`，並保留早於送出回覆就完成的工作。
+- `f931f1c` 接上 AcmeUI 桌面。winit 的 `EventLoopProxy` 喚醒主執行緒，由主執行緒逐幀 drain 核心事件。沿用核心的既有登入匯入，支援瀏覽器裝置碼與帳密。標題列顯示使用者與點數，登出狀態也能編輯草稿和選模型。
+- 生成頁顯示報價、排隊、失敗和完成狀態。`MediaCache` 在背景解碼，主執行緒將 RGBA 交給 AcmeUI。Library 分頁共用卡片，燈箱可巡覽已載入的項目、複製 prompt、選擇原始檔下載位置及確認刪除。
+- 視窗會標示不可用的播放、缺少參考檔的模型與服務錯誤。`ARTCRAFT_MOCK=1` 提供本機樣本與模擬生成。瀏覽器核准可以在關閉登入對話框後繼續。
 
-## 執行
+Phase 1 的交付紀錄保存在 `4c89542`，Phase 2 以 `fd4e878` 的核心 API 為基礎。
 
-從 ArtCraft workspace 根目錄執行 `cargo run -p artcraft_acme`。Tab 和 Shift+Tab 巡覽控制項，Enter 或 Space 啟動，選單可用方向鍵選取及 Escape 關閉。Prompt 中的 Enter 換行，Ctrl+Enter 執行模擬產生。
+## 執行方式
+
+在 workspace 根目錄執行以下指令。其他畫面代號與 PNG 診斷方式見 [README.md](README.md)。
 
 ```powershell
-$env:ARTCRAFT_PAGE = 'create-image'
-$env:ARTCRAFT_SCREENSHOT = Join-Path (Get-Location) 'artcraft-acme\image.png'
-$env:ARTCRAFT_SCREENSHOT_EXIT = '1'
+$env:LIBCLANG_PATH = 'C:/Program Files/LLVM/bin'
+$env:SQLX_OFFLINE = 'true'
 cargo run -p artcraft_acme
-Remove-Item Env:ARTCRAFT_PAGE, Env:ARTCRAFT_SCREENSHOT, Env:ARTCRAFT_SCREENSHOT_EXIT
 ```
 
-三個環境變數一起使用會以 AcmeUI 的 CPU renderer 輸出 1440×900 PNG 後結束。省略 `ARTCRAFT_SCREENSHOT_EXIT` 時，視窗照常執行並將第一張呈現的 Scene 另存為 PNG。完整頁面代號見 [README.md](README.md)。
+如需離線操作，先設定 `$env:ARTCRAFT_MOCK = '1'`。若要使用正式後端，請在啟動前移除該環境變數。
 
-## artcraft_core 整合需求
+## 驗證
 
-1. **模型與參數。** 以 `Backend::load_models(Modality)` 和 `Event::Models` 更新 `models::Catalog`，把 `image_page`、`video_page`、`audio_page` 的 `ModelInfo` 轉成 `CreationViewModel::choices`。使用核心的穩定模型 ID、預設值、支援的輸出參數和批次限制。替換模型或目錄時重新檢查草稿選項。
-2. **產生與成本。** 將草稿轉為 `Backend::estimate_cost` 與 `Backend::generate` 所需的欄位及 `EnqueueMeta`。以 `Event::Cost`、`Event::Enqueued`、`Event::EnqueueFailed` 更新成本、工作狀態與錯誤。現有 trait 的 `generate` 回傳即時 UI 狀態文字，真正入列結果由 backend 事件帶回。
-3. **喚醒與資料。** `Backend::new` 需要 `repaint::RepaintHandle`。可讓 `Repaint` 實作以 winit proxy 傳回 backend 喚醒事件，和 AccessKit 事件一起進入 host，由 UI 執行緒呼叫 `Backend::drain`。登入、credits 和 Library 接續使用 `Event::Session`、`Event::Credits`、`feed::FeedStore` 與工作、媒體事件。
-4. **Workspace。** 根 `Cargo.toml` 已註冊成員。隔離驗證副本的 `scratch/workspace/Cargo.lock` 在核對時比根 lockfile 多三筆依賴關係。兩筆來自 `artcraft_acme` 的 `acme-text` 與 `unicode-segmentation`，另一筆是 `artcraft_native` 對 `artcraft_core` 的依賴。請在整合根工作區時一併更新 lockfile。
+- `PASS` `cargo build -p artcraft_acme`。[final-build.log](target/phase2-qa/final-build.log)
+- `PASS` `cargo test -p artcraft_acme`，15 項通過。[final-tests.log](target/phase2-qa/final-tests.log)
+- `PASS` `cargo test -p artcraft_core backend::media_cache::tests`，8 項通過。[core-media-tests.log](target/phase2-qa/core-media-tests.log)
+- `PASS` `cargo clippy -p artcraft_acme --all-targets --no-deps -- -D warnings`。[final-target-clippy.log](target/phase2-qa/final-target-clippy.log)
+- `FAIL` `cargo clippy -p artcraft_acme`。工作區既有的 `enums` 依賴觸發 `clippy::deprecated_semver`。[final-clippy.log](target/phase2-qa/final-clippy.log)
+- `PASS` Windows 原生互動與獨立視覺審查。檢查 960×640 邏輯像素、150% DPI 的視窗，以及 1440×900 PNG。獨立評分 93/100，六項皆達 4/5，抽查無重大缺陷。
+- `NOT_RUN` 正式帳戶與遠端操作。登入、計價、付費生成及私人檔案下載或刪除的介面接線，採用核心事件測試和 mock 操作驗證。
+- `BLOCKED` `artcraft-acme/scratch/` 清理。清點 7,774 個檔案，共 5,104,676,394 bytes，無 Git 追蹤檔或重解析點。執行政策以 `blocked by policy` 拒絕 PowerShell 遞迴刪除，目錄仍在。
 
-## 驗證結果
+在 Windows x64 與 Rust 1.99 驗證。原生互動涵蓋編輯草稿、選單鍵盤焦點、登入遮罩、Library 換頁、燈箱巡覽與模擬刪除。UI Automation 確認密碼欄沒有值，換頁後焦點落在新頁第一張卡。Windows 的 ComboBox 可取得焦點並用鍵盤開啟，工具未偵測到 ExpandCollapsePattern。
 
-Windows 11、150% DPI、RTX 3060、Rust/Cargo 1.99.0 `x86_64-pc-windows-gnu`。Cargo 命令在 `artcraft-acme/scratch/workspace` 的 workspace 副本執行，使用根 manifest 及核心的當時版本。Cargo 同時列出既有其他 crate manifest 的警告。
+本機 RTX 3060 的 dev build，在最終 mock 視窗樣本中，首幀耗時 186.74 ms。其後 17 個已呈現畫面的總耗時中位數為 9.69 ms，p95 為 127.71 ms。此量測涵蓋場景建構及 render 呼叫，樣本包含切換頁面和對話框。[windows-final-frames.log](target/phase2-qa/windows-final-frames.log)
 
-| 檢查 | 結果 | 證據 |
-| --- | --- | --- |
-| `cargo build -p artcraft_acme` | PASS | 退出碼 0，dev profile 6.37 s。[記錄](scratch/final-build.log) |
-| `cargo test -p artcraft_acme` | PASS | 退出碼 0，4 passed、0 failed。涵蓋草稿隔離、鍵盤選單、Unicode 多行與選取範圍，以及最小尺寸選單與 toast 控制項邊界。[記錄](scratch/final-test.log) |
-| `cargo clippy -p artcraft_acme --all-targets -- -D warnings` | PASS | 退出碼 0，`artcraft_acme` lint 無警告。[記錄](scratch/final-clippy.log) |
-| `cargo check -p artcraft_acme --all-targets` 與兩格縮排 rustfmt 檢查 | PASS | 退出碼 0。[Cargo 記錄](scratch/final-check.log) |
-| PNG 診斷 | PASS | 六張 1440×900 離屏 PNG，實際視窗的首張 Scene 為 1848×1008。無效頁面和無法寫入的路徑皆回傳 1。[Image](scratch/create-image.png) · [Video](scratch/create-video.png) · [Audio](scratch/create-audio.png) · [Home](scratch/home.png) · [Library](scratch/library.png) · [工具頁](scratch/remove-background.png) · [實際視窗 Scene](scratch/live-presented.png) |
-| Windows wgpu 視窗及 UI Automation | PASS | 多行輸入、選單方向鍵與選取、Escape 後焦點返回、切頁、側欄、模擬產生、標題列拖移、最小化、最大化、還原與關閉。UIA TextPattern 讀回兩行完全相符並報告一個 caret range。[最小視窗實際畫面](scratch/min-picker.png) · [同一狀態的 UIA 樹](scratch/min-picker-uia.txt) |
-| 獨立程式與視覺審查 | PASS | 審查涵蓋文字資料及焦點邊界。視覺獨立評分 94/100，六個維度皆達 4/5，觀察範圍內無重大缺陷。 |
-| 原生 dev 效能取樣 | PASS | 960×640 邏輯像素，連續六個同頁 focus/輸入畫面為 5.66–10.86 ms。切換畫面結構的單次樣本中，顯示 toast 為 137.56 ms、開啟選單為 117.58 ms。數據為應用程式從建 Scene 到 renderer 回傳的時間。[記錄](scratch/live-acceptance.log) |
-| 實體螢幕閱讀器、注音 IME、200% 縮放、macOS/Linux 和 release 效能 | NOT_RUN | 驗證範圍為 Windows 150% dev build。TextPattern 提供邏輯行和選取範圍，逐字放大定位仍待驗證。 |
+獨立審查依序評為構圖 5/5、可讀性 5/5、色彩與影像 4/5、間距 4/5、互動 5/5、視覺一致性 5/5。模擬地景在燈箱放大時可見像素邊緣，Library 末頁的返回按鈕距離左側卡片較遠。下列畫面與記錄留在本機忽略的 `target/phase2-qa/`。
 
-視覺分項為構圖 5、排版 4、色彩與對比 5、間距與細節 5、互動回饋 4、原版識別 5。檢查實際 PNG 後修正加權字型回退、Home 卡片換行和窄視窗裁切；小尺寸 HUD 較密，切換畫面結構仍比同頁輸入慢。
+- Windows 的生成頁、選單與 Library 換頁。[生成歷史](target/phase2-qa/windows-min-feed.png)、[鍵盤選單](target/phase2-qa/windows-min-picker.png)、[Library 第二頁](target/phase2-qa/windows-min-library-page2.png)
+- 登入、燈箱與刪除確認。[登入](target/phase2-qa/windows-min-sign-in.png)、[燈箱](target/phase2-qa/windows-min-lightbox.png)、[刪除確認](target/phase2-qa/windows-min-delete.png)
+- 1440×900 CPU 截圖。[Library](target/phase2-qa/final-library.png)、[Audio](target/phase2-qa/final-create-audio.png)、[Video](target/phase2-qa/final-create-video.png)
 
-Phase 1 的程式提交為 `2ba2017` 與 `2c79155`，位於本機 `feat/acmeui-native`。測試用視窗已正常關閉。過程中一次 nightly 診斷觸發 rustup 自動安裝 GNU nightly；建置與驗收使用原有的 stable 1.99。
+## 核心與工作區交接
+
+- 原始 Clippy 指令的阻擋點是 `crates/schema/public/enums/src/by_table/users/user_signup_source.rs:21`。`#[deprecated(since = "2026-01-30")]` 在 `fd4e878` 已存在。套件本身的嚴格 lint 已通過。
+- `Backend::poll_jobs`、`load_batch`、`load_prompt` 的錯誤目前只記錄到核心 log，介面以等待期限呈現失敗。若要立即顯示伺服器原因，可在核心提供具型別的失敗事件，連同輪詢或檔案請求識別值回傳。
+- 刪除與下載收到現有的成功事件或錯誤通知後解除進行狀態。若要把多筆操作各自追蹤，核心錯誤事件需帶上媒體 token 或目的路徑。
+- 本地提交位於 `feat/acmeui-native`，未推送。此次測試開啟的 Windows 視窗均已正常關閉。
