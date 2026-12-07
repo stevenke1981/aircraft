@@ -21,6 +21,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 use crate::app::{App, Effect};
 use crate::diagnostics::{self, Diagnostics};
 use crate::local_media::{Dialog as LocalDialog, Mode as LocalMode};
+use crate::paint::Dialog as PaintDialog;
 use crate::server_tools::Tool;
 use crate::theme as t;
 use crate::workspace::Workspace;
@@ -255,6 +256,8 @@ impl LiveWindow {
         self.pointer = Point::new(point.x, point.y);
         let cursor = if let Some(edge) = self.resize_edge() {
           resize_cursor(edge)
+        } else if app.over_paint_canvas(self.pointer) {
+          CursorIcon::Crosshair
         } else {
           cursor_icon(app.cursor(self.pointer))
         };
@@ -429,6 +432,21 @@ impl LiveWindow {
             };
             if let Some(path) = dialog.save_file() {
               app.save_local_media(mode, path);
+            }
+          },
+        }
+      },
+      Effect::PaintDialog(action) => {
+        let dialog = rfd::FileDialog::new().set_parent(self.window.as_ref());
+        match action {
+          PaintDialog::Open => {
+            if let Some(path) = dialog.add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
+              app.open_paint_image(path);
+            }
+          },
+          PaintDialog::Save => {
+            if let Some(path) = dialog.add_filter("PNG image", &["png"]).set_file_name("canvas.png").save_file() {
+              app.save_paint_image(path);
             }
           },
         }

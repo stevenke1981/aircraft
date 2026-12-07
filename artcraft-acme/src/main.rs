@@ -8,6 +8,7 @@ mod gallery;
 mod local_media;
 mod mock;
 mod overlay;
+mod paint;
 mod prompt_box;
 mod render;
 mod server_tools;

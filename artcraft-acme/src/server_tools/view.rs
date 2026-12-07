@@ -102,7 +102,7 @@ pub(crate) fn index(width: f32) -> Node {
             ui::control(tool.slug(), tool.label())
               .full_width(true)
               .text_align(TextAlign::Left)
-              .on_click(Action::Navigate(Page::Server(tool))),
+              .on_click(Action::Navigate(Page::for_tool(tool))),
           )
           .child(
             label_builder(detail)
@@ -123,7 +123,7 @@ pub(crate) fn index(width: f32) -> Node {
     .pt(t::XL)
     .pb(t::SM)
     .gap(t::LG)
-    .child(column().w(Length::px(width)).child(ui::display("Server tools")))
+    .child(column().w(Length::px(width)).child(ui::display("Tools")))
     .child(tools)
     .build()
 }

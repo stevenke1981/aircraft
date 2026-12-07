@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use artcraft_core::backend::UploadedMedia;
+use artcraft_core::backend::canvas::CanvasRequest;
 use artcraft_core::backend::providers::jobs::ProviderJob;
 use artcraft_core::backend::tools::{AssetKind, AssetModel, ToolEvent, ToolRequest, ToolSubmission};
 use artcraft_core::backend::wire::{Job, JobPhase, MediaFile};
@@ -31,6 +32,7 @@ pub(crate) enum Tool {
   World,
   ImageWatermark,
   VideoWatermark,
+  Canvas,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,6 +106,7 @@ pub(crate) enum Request {
   Models(AssetKind),
   Estimate(u64, ToolRequest),
   Submit(u64, ToolRequest),
+  Canvas(u64, CanvasRequest),
   Asset(u64, String),
   Batch(String, String),
 }
@@ -316,17 +319,27 @@ impl ServerTools {
   }
 
   pub fn submit(&mut self, tool: Tool, now: Instant, next: &mut u64) -> Option<Request> {
+    let request = self.tool_request(tool)?;
+    let id = self.register_job(tool, now, next)?;
+    Some(Request::Submit(id, request))
+  }
+
+  pub fn submit_canvas(&mut self, request: CanvasRequest, now: Instant, next: &mut u64) -> Option<Request> {
+    let id = self.register_job(Tool::Canvas, now, next)?;
+    Some(Request::Canvas(id, request))
+  }
+
+  fn register_job(&mut self, tool: Tool, now: Instant, next: &mut u64) -> Option<u64> {
     if self.busy(tool) {
       return None;
     }
-    let request = self.tool_request(tool)?;
     let id = next_id(next);
     if self.jobs.len() >= MAX_HISTORY {
       let older = self.jobs.iter().rposition(|record| !record.state.active())?;
       self.jobs.remove(older);
     }
     self.jobs.insert(0, Record { tool, id, expires: now + CALL_WAIT, state: JobState::Submitting });
-    Some(Request::Submit(id, request))
+    Some(id)
   }
 
   pub fn tool_event(&mut self, event: ToolEvent, now: Instant, next: &mut u64) -> (Vec<Request>, Option<Completed>) {
@@ -621,7 +634,7 @@ impl ServerTools {
     }
   }
 
-  fn busy(&self, tool: Tool) -> bool {
+  pub fn busy(&self, tool: Tool) -> bool {
     self.jobs.iter().any(|record| record.tool == tool && matches!(record.state, JobState::Submitting))
   }
 
@@ -748,7 +761,7 @@ impl ServerTools {
 }
 
 impl Tool {
-  pub const ALL: [Self; 7] = [
+  pub const ALL: [Self; 8] = [
     Self::BackgroundRemoval,
     Self::BackgroundChange,
     Self::Angles,
@@ -756,6 +769,7 @@ impl Tool {
     Self::World,
     Self::ImageWatermark,
     Self::VideoWatermark,
+    Self::Canvas,
   ];
 
   pub fn label(self) -> &'static str {
@@ -767,6 +781,7 @@ impl Tool {
       Self::World => "Image to 3D World",
       Self::ImageWatermark => "Image Watermark Remover",
       Self::VideoWatermark => "Video Watermark Remover",
+      Self::Canvas => "Draw",
     }
   }
 
@@ -778,6 +793,7 @@ impl Tool {
       Self::Object => "Build a 3D object from one reference image.",
       Self::World => "Build a World Labs scene from reference images.",
       Self::ImageWatermark | Self::VideoWatermark => "Processing is unavailable.",
+      Self::Canvas => "Draw in layers and paint a mask for inpainting.",
     }
   }
 
@@ -790,6 +806,7 @@ impl Tool {
       Self::World => "create-world",
       Self::ImageWatermark => "image-watermark-remover",
       Self::VideoWatermark => "video-watermark-remover",
+      Self::Canvas => "draw",
     }
   }
 
@@ -829,6 +846,7 @@ impl Tool {
       Self::Angles => "Generate angle",
       Self::Object => "Generate object",
       Self::World => "Generate world",
+      Self::Canvas => "Edit image",
       _ => "Unavailable",
     }
   }

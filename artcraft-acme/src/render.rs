@@ -14,6 +14,7 @@ use anyhow::Result;
 use crate::editor::PromptEditor;
 use crate::editor::secret::SecretEditor;
 use crate::local_media::LocalAction;
+use crate::paint::PaintAction;
 use crate::shell::{Action, Page};
 use crate::theme as t;
 use crate::ui::Node;
@@ -362,6 +363,9 @@ pub(crate) fn accessibility(
         access.add_action(AccessAction::Focus);
       },
       Some(Action::Resource(_) | Action::OpenWebTool(_)) => access.set_role(Role::Link),
+      Some(Action::Paint(PaintAction::Surface)) => {
+        access.set_description("Use the arrow keys to move. Press Space or Enter to apply the current tool.");
+      },
       Some(Action::TogglePicker(picker)) => {
         let expanded = view.maybe_picker == Some(*picker);
         access.set_role(Role::ComboBox);

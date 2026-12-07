@@ -66,3 +66,12 @@ cargo run -p artcraft_acme
 - `PASS` Windows 960×640、150% DPI 以兩段本機素材驗證。擷取 10 張影格並存出 320×180 PNG。影片經分割、調序、裁切與鍵盤復原／重做後，匯出 5.000 秒 H.264／AAC MP4，最後兩秒為靜音。獨立視覺 94/100，六項均至少 4/5。最小視窗同時顯示兩張擷取縮圖，其餘以按鈕巡覽。[擷取](target/phase3-qa/3b-windows-frames.png)、[剪輯](target/phase3-qa/3b-windows-editor.png)
 - `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 25、core 47、native 28 項測試通過，native 原有 1 項忽略。核心及 native 的既有 Clippy 警告仍會列出。[建置](target/phase3-qa/3b-build.log)、[測試](target/phase3-qa/3b-tests.log)、[Clippy](target/phase3-qa/3b-clippy.log)
 - 在 320×180、24 fps 素材上，8 次獨立取樣的 FFmpeg 子程序中位數為 49.11 ms，包含啟動、定位、解碼和 PNG 編碼。修正選幀的補充實測約 45–50 ms。未量測 4K、HDR 或長片的效能。
+
+## Phase 3c · Draw 與 Edit Image
+
+- 從 Tools 開啟 Draw，或從側欄開啟 Edit Image。兩頁共用自繪 AcmeUI 畫布與 CPU raster。支援筆刷、橡皮擦、加減遮罩、六層圖層、顯示切換、重排、復原與重做。方向鍵移動畫筆，Space 或 Enter 落筆。匯入保留長寬比與 EXIF 方向，畫布長邊上限 1600 px。PNG 輸出合成可見圖層，遮罩只作為預覽和局部重繪的輸入。
+- 提示詞編修用 Nano Banana 的既有 ArtCraft OmniGen 路徑。局部重繪用 Flux Pro 1 Fill，送出同尺寸的黑白遮罩。核心沿用既有 `image` 依賴及工具工作事件，並將完成的媒體帶入 Library。底圖與遮罩均以上傳中間檔處理。
+- `PASS` Windows 960×640、150% DPI 驗證匯入帶 EXIF 旋轉的 JPEG、畫筆拖曳、橡皮擦、切換圖層可見性、鍵盤復原／重做、遮罩、提示詞輸入及 PNG 儲存與重開。實際匯出為 960×640 RGBA，未帶入遮罩。修正後確認拖曳前後畫布的可操作區域位置與大小相同。交接圖使用本機程式產生的測試素材。[Draw](target/phase3-qa/3c-draw-windows.png)、[Edit Image](target/phase3-qa/3c-final-windows.png)、[1440×900](target/phase3-qa/3c-edit-1440.png)、[匯出 PNG](target/phase3-qa/3c-gui-canvas.png)
+- `PASS` 獨立視覺 91/100，六項均至少 4/5。最小視窗的尺寸與模型標示較小，Draw 以麵包屑和頁名標示位置。AccessKit 可操作畫布，未提供像素座標播報。Windows 174 筆暖畫面的繪製呼叫中位數為 8.57 ms，混合操作 p95 為 79.39 ms，場景處理中位數為 3.01 ms。未量測 GPU 完成時間或滿尺寸六層負載。[原生記錄](target/phase3-qa/3c-windows.log)
+- `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 32、core 50、native 28 項測試通過，native 原有 1 項忽略。測試涵蓋遮罩的尺寸與極性、請求欄位、工作結果進入 Library，以及出界再返回不會留下多餘筆畫。[建置](target/phase3-qa/3c-build.log)、[測試](target/phase3-qa/3c-tests.log)、[Clippy](target/phase3-qa/3c-clippy.log)
+- `NOT_RUN` 付費生成與螢幕閱讀器實際朗讀。雲端契約以離線測試驗證，mock 會停用送件並顯示原因。

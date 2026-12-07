@@ -7,6 +7,7 @@ use acme_ui::{ButtonVariant, LabelWrap, LivePoliteness, column, label_builder, r
 use crate::gallery;
 use crate::local_media::{LocalAction, LocalMedia, Mode};
 use crate::overlay::Overlay;
+use crate::paint::{Mode as PaintMode, Paint, PaintAction};
 use crate::prompt_box;
 use crate::prompt_box::PickerMenu;
 use crate::server_tools::{self, Setting, Tool};
@@ -41,6 +42,7 @@ pub(crate) struct Shell<'a> {
   pub maybe_overlay: Option<&'a Overlay>,
   pub username: &'a str,
   pub local_media: &'a LocalMedia,
+  pub paint: &'a Paint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +51,7 @@ pub(crate) enum Page {
   Create(Media),
   Server(Tool),
   ToolIndex,
+  Draw,
   EditImage,
   Stage,
   EditVideo,
@@ -87,6 +90,7 @@ pub(crate) enum Action {
   ToolDownload(Tool, String),
   OpenAsset,
   Local(LocalAction),
+  Paint(PaintAction),
   GalleryOffset(GalleryId, usize),
   MoreMedia(GalleryId, usize),
   DismissJob(GalleryId, String),
@@ -143,6 +147,10 @@ impl Shell<'_> {
       Page::ToolIndex => server_tools::view::index(content_width),
       Page::EditVideo => self.local_media.view(Mode::Editor, content_width, body_height),
       Page::ExtractFrame => self.local_media.view(Mode::Frames, content_width, body_height),
+      Page::Draw | Page::EditImage => {
+        let mode = if self.page == Page::Draw { PaintMode::Draw } else { PaintMode::Edit };
+        self.paint.view(mode, workspace.canvas_cloud(), content_width, body_height)
+      },
       Page::Home => home(content_width),
       Page::Library => gallery::view(workspace, GalleryId::Library, content_width, body_height),
       page => placeholder(page.label(), "This tool is available in the ArtCraft web app.", Some(page), content_width),
@@ -279,9 +287,13 @@ impl Page {
         .into_iter()
         .chain(CREATE)
         .chain(STUDIO)
-        .chain(Tool::ALL.into_iter().map(Self::Server))
+        .chain(Tool::ALL.into_iter().map(Self::for_tool))
         .find(|page| page.slug() == slug),
     }
+  }
+
+  pub fn for_tool(tool: Tool) -> Self {
+    if tool == Tool::Canvas { Self::Draw } else { Self::Server(tool) }
   }
 
   pub fn slug(self) -> &'static str {
@@ -292,6 +304,7 @@ impl Page {
       Self::Create(Media::Audio) => "create-audio",
       Self::Server(tool) => tool.slug(),
       Self::ToolIndex => "tools",
+      Self::Draw => "draw",
       Self::EditImage => "edit-image",
       Self::Stage => "stage",
       Self::EditVideo => "video-editor",
@@ -306,6 +319,7 @@ impl Page {
       Self::Create(media) => media.label(),
       Self::Server(tool) => tool.label(),
       Self::ToolIndex => "Tools",
+      Self::Draw => "Draw",
       Self::EditImage => "Edit Image",
       Self::Stage => "3D Stage",
       Self::EditVideo => "Edit Video",
@@ -315,7 +329,11 @@ impl Page {
   }
 
   pub fn is_placeholder(self) -> bool {
-    matches!(self, Self::EditImage | Self::Stage)
+    self == Self::Stage
+  }
+
+  pub fn is_canvas(self) -> bool {
+    matches!(self, Self::Draw | Self::EditImage)
   }
 
   pub fn local_mode(self) -> Option<Mode> {
@@ -328,7 +346,7 @@ impl Page {
 
   pub fn web_url(self) -> &'static str {
     match self {
-      Self::EditImage => "https://app.getartcraft.com/pagedraw",
+      Self::Draw | Self::EditImage => "https://app.getartcraft.com/pagedraw",
       Self::Stage => "https://app.getartcraft.com/pagescene",
       Self::EditVideo => "https://app.getartcraft.com/video-editor",
       Self::ExtractFrame => "https://app.getartcraft.com/frame-extractor",
@@ -344,7 +362,7 @@ impl Page {
       Self::Create(Media::Audio) => "music",
       Self::Server(Tool::Object) | Self::Stage => "box",
       Self::Server(Tool::World) => "globe",
-      Self::EditImage => "pencil",
+      Self::Draw | Self::EditImage => "pencil",
       Self::EditVideo | Self::ExtractFrame => "film",
       Self::Server(_) | Self::ToolIndex => "wand",
       Self::Library => "library",

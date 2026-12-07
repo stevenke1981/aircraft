@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use acme_core::{ImageKey, Rgba8Image};
+use artcraft_core::backend::canvas::CanvasRequest;
 use artcraft_core::backend::media_cache::{Lookup, MediaCache};
 use artcraft_core::backend::tools::{FailedRequest, ToolEvent};
 use artcraft_core::backend::wire::{Job, MediaFile, SessionUser};
@@ -18,6 +19,7 @@ use url::Url;
 
 use crate::catalog::{CatalogModel, CatalogStatus, Generation};
 use crate::mock::{self, MockViewModel};
+use crate::paint::Cloud;
 use crate::server_tools::{self, Completed, ServerTools, Setting, Tool};
 use crate::server_tools::view::{JobCard, Panel};
 use crate::shell::Page;
@@ -261,29 +263,7 @@ impl Workspace {
 
   pub fn tool_view(&mut self, tool: Tool, width: f32, height: f32) -> Node {
     let data = self.tools.panel(tool, matches!(self.account, Account::SignedIn(_)), self.is_mock());
-    let mocking = self.is_mock();
-    let jobs = self
-      .tools
-      .cards(tool)
-      .into_iter()
-      .map(|card| JobCard {
-        thumbnail: if mocking {
-          self
-            .tools
-            .output(tool, &card.key)
-            .and_then(|file| self.gallery(GalleryId::Library).store.find(&file.token))
-            .and_then(mock::thumbnail)
-            .map(Thumbnail::Ready)
-        } else {
-          card.image.as_deref().map(|url| self.thumbnail_url(Some(url)))
-        },
-        token: card.key,
-        label: card.title,
-        status: card.status,
-        can_open: card.available,
-        can_download: card.available && self.maybe_downloading.is_none(),
-      })
-      .collect();
+    let jobs = self.tools.cards(tool).into_iter().map(|card| self.tool_job_card(tool, card)).collect();
     server_tools::view::view(
       tool,
       Panel {
@@ -301,6 +281,55 @@ impl Workspace {
       width,
       height,
     )
+  }
+
+  pub fn canvas_cloud(&mut self) -> Cloud {
+    let notice = if self.is_mock() {
+      Some("Cloud editing is unavailable in mock mode.")
+    } else {
+      match self.account {
+        Account::Checking => Some("Checking session…"),
+        Account::SignedOut => Some("Sign in to run cloud edits."),
+        Account::SignedIn(_) => None,
+      }
+    };
+    Cloud {
+      can_submit: self.can_submit_canvas(),
+      notice,
+      job: self.tools.cards(Tool::Canvas).into_iter().next().map(|card| self.tool_job_card(Tool::Canvas, card)),
+    }
+  }
+
+  pub fn can_submit_canvas(&self) -> bool {
+    !self.is_mock() && matches!(self.account, Account::SignedIn(_)) && !self.tools.busy(Tool::Canvas)
+  }
+
+  pub fn submit_canvas(&mut self, request: CanvasRequest, now: Instant) {
+    if self.can_submit_canvas()
+      && let Some(request) = self.tools.submit_canvas(request, now, &mut self.next_request)
+    {
+      self.tool_requests([request]);
+    }
+  }
+
+  fn tool_job_card(&mut self, tool: Tool, card: server_tools::CardData) -> JobCard {
+    JobCard {
+      thumbnail: if self.is_mock() {
+        self
+          .tools
+          .output(tool, &card.key)
+          .and_then(|file| self.gallery(GalleryId::Library).store.find(&file.token))
+          .and_then(mock::thumbnail)
+          .map(Thumbnail::Ready)
+      } else {
+        card.image.as_deref().map(|url| self.thumbnail_url(Some(url)))
+      },
+      token: card.key,
+      label: card.title,
+      status: card.status,
+      can_open: card.available,
+      can_download: card.available && self.maybe_downloading.is_none(),
+    }
   }
 
   pub fn tool_prompt(&self, tool: Tool) -> &str {
@@ -833,7 +862,8 @@ impl Workspace {
       }
     }
     self.gallery_mut(GalleryId::Library).store.apply_batch(kind, std::slice::from_ref(&done.file));
-    self.notify(format!("{} result is ready.", done.tool.label()), false);
+    let label = if done.tool == Tool::Canvas { "Canvas edit" } else { done.tool.label() };
+    self.notify(format!("{label} result is ready."), false);
   }
 
   fn apply_jobs(&mut self, jobs: Vec<Job>, now: Instant) {
@@ -1006,6 +1036,7 @@ impl Workspace {
         server_tools::Request::Models(kind) => backend.load_asset_models(kind),
         server_tools::Request::Estimate(id, request) => backend.estimate_tool(id, request),
         server_tools::Request::Submit(id, request) => backend.submit_tool(id, request),
+        server_tools::Request::Canvas(id, request) => backend.submit_canvas(id, request),
         server_tools::Request::Asset(id, token) => backend.load_tool_asset(id, token),
         server_tools::Request::Batch(id, batch) => backend.load_batch(id, batch),
       },

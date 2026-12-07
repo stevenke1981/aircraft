@@ -1,5 +1,7 @@
 use super::*;
 
+use artcraft_core::backend::canvas::CanvasKind;
+use artcraft_core::backend::tools::ToolSubmission;
 use artcraft_core::backend::wire::{Job, Prompt};
 use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
 use serde_json::json;
@@ -120,6 +122,40 @@ fn enqueued_jobs_transition_to_a_media_card_or_a_dismissible_failure() {
   workspace.apply_event(Event::Jobs(vec![completed, failed]), now);
   assert!(workspace.gallery(image).store.failed.is_empty());
   assert_eq!(workspace.gallery(image).store.items.len(), 1);
+}
+
+#[test]
+fn canvas_jobs_resolve_through_the_shared_job_poll_and_library() {
+  let now = Instant::now();
+  let mut workspace = live(Account::SignedIn(user()));
+  let request = || CanvasRequest { image_png: vec![1], prompt: "Restore a cloud".into(), kind: CanvasKind::Prompted };
+  workspace.submit_canvas(request(), now);
+  workspace.submit_canvas(request(), now);
+  let [Request::Tool(server_tools::Request::Canvas(id, input))] = workspace.requests.as_slice() else {
+    panic!("the canvas should have one active submission")
+  };
+  assert_eq!(input.prompt, "Restore a cloud");
+  let id = *id;
+
+  let mut completed = job("canvas-job", "complete_success");
+  completed.maybe_result = Some(
+    serde_json::from_value(json!({
+      "entity_token": "canvas-result", "media_links": {"cdn_url": "https://example.test/canvas.png"}
+    }))
+    .unwrap(),
+  );
+  workspace.apply_event(Event::Jobs(vec![completed]), now);
+  workspace.apply_tool_event(
+    ToolEvent::Submitted { id, result: Ok(ToolSubmission::Session(vec!["canvas-job".into()])) },
+    now,
+  );
+  assert!(matches!(workspace.requests.last(), Some(Request::Tool(server_tools::Request::Asset(key, token)))
+    if *key == id && token == "canvas-result"));
+  workspace.apply_tool_event(ToolEvent::Asset { id, result: Err("No extra metadata".into()) }, now);
+
+  assert!(workspace.can_submit_canvas());
+  assert!(workspace.item(GalleryId::Library, "canvas-result").is_some());
+  assert!(workspace.canvas_cloud().job.unwrap().can_open);
 }
 
 #[test]

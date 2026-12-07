@@ -20,6 +20,7 @@ use crate::editor::PromptEditor;
 use crate::editor::secret::SecretEditor;
 use crate::local_media::{Dialog as LocalDialog, LocalAction, LocalMedia, Mode as LocalMode};
 use crate::overlay::{self, Overlay};
+use crate::paint::{Dialog as PaintDialog, Paint, PaintAction, Task as PaintTask};
 use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
 use crate::server_tools::{self, Tool};
@@ -37,6 +38,7 @@ mod tests;
 pub(crate) struct App {
   workspace: Workspace,
   local_media: LocalMedia,
+  paint: Paint,
   page: Page,
   sidebar: bool,
   maximized: bool,
@@ -63,6 +65,7 @@ pub(crate) struct App {
   started: Instant,
   maybe_selecting: Option<Input>,
   maybe_scrubbing: Option<(Rect<Logical>, u64)>,
+  maybe_painting: Option<Rect<Logical>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -82,6 +85,7 @@ pub(crate) enum Effect {
   PickToolInput { tool: Tool, reference: bool, limit: usize },
   SaveToolOutput { tool: Tool, key: String, filename: String },
   LocalDialog(LocalDialog),
+  PaintDialog(PaintDialog),
 }
 
 pub(crate) struct Frame {
@@ -112,6 +116,7 @@ impl App {
     Ok(Self {
       workspace,
       local_media: LocalMedia::new(),
+      paint: Paint::new()?,
       page,
       sidebar: true,
       maximized: false,
@@ -138,6 +143,7 @@ impl App {
       started: Instant::now(),
       maybe_selecting: None,
       maybe_scrubbing: None,
+      maybe_painting: None,
     })
   }
 
@@ -152,6 +158,7 @@ impl App {
       maybe_overlay: self.maybe_overlay.as_ref(),
       username: &self.username.text(),
       local_media: &self.local_media,
+      paint: &self.paint,
     }
     .view(&mut self.workspace, width, height);
     let roots = std::slice::from_ref(&node);
@@ -216,6 +223,8 @@ impl App {
         Action::CloseOverlay
       } else if matches!(self.page, Page::Create(_)) {
         Action::EditPrompt
+      } else if self.page.is_canvas() {
+        Action::Paint(PaintAction::Surface)
       } else {
         Action::Navigate(self.page)
       };
@@ -269,6 +278,12 @@ impl App {
     self
       .local_media
       .frame(self.page.local_mode().filter(|_| !self.closing && self.maybe_overlay.is_none()), now);
+    let canvas_visible = self.page.is_canvas() && !self.closing && self.maybe_overlay.is_none();
+    if let Some(request) = self.paint.frame(canvas_visible)
+      && !self.closing
+    {
+      self.workspace.submit_canvas(request, now);
+    }
     if let Some(notice) = self.workspace.maybe_notice.take() {
       self.maybe_toast = Some(notice);
     }
@@ -282,19 +297,35 @@ impl App {
   }
 
   pub fn deadline(&self, now: Instant) -> Option<Instant> {
-    self.workspace.deadline(now).into_iter().chain(self.local_media.deadline(now)).min()
+    self
+      .workspace
+      .deadline(now)
+      .into_iter()
+      .chain(self.local_media.deadline(now))
+      .chain(self.paint.deadline(now))
+      .min()
   }
 
   pub fn request_close(&mut self) {
     self.closing = true;
     self.maybe_scrubbing = None;
-    if self.local_media.still_working() {
-      self.maybe_toast = Some(Toast { text: "Finishing local video work before closing…".into(), error: false });
+    self.maybe_painting = None;
+    self.paint.finish_stroke();
+    if self.local_media.still_working() || self.paint.still_working() {
+      self.maybe_toast = Some(Toast { text: "Finishing local work before closing…".into(), error: false });
     }
   }
 
   pub fn can_close(&self) -> bool {
-    self.closing && !self.local_media.still_working()
+    self.closing && !self.local_media.still_working() && !self.paint.still_working()
+  }
+
+  pub fn open_paint_image(&mut self, path: PathBuf) {
+    self.paint.open(path);
+  }
+
+  pub fn save_paint_image(&mut self, path: PathBuf) {
+    self.paint.save(path);
   }
 
   pub fn open_local_media(&mut self, mode: LocalMode, files: Vec<PathBuf>) {
@@ -326,6 +357,9 @@ impl App {
   }
 
   pub fn pointer_move(&mut self, point: Point<Logical>) -> bool {
+    if self.paint_at(point) {
+      return true;
+    }
     if self.scrub_at(point) {
       return true;
     }
@@ -339,6 +373,7 @@ impl App {
   }
 
   pub fn pointer_leave(&mut self) {
+    self.paint.pause_stroke();
     self.clicks.on_pointer_leave();
   }
 
@@ -346,10 +381,35 @@ impl App {
     self.controls.hit.hit_test_cursor(point)
   }
 
+  pub fn over_paint_canvas(&self, point: Point<Logical>) -> bool {
+    self.maybe_painting.is_some()
+      || (self.page.is_canvas()
+        && self.controls.hit.hit_test(point).and_then(|hit| self.controls.action(hit.id))
+          == Some(&Action::Paint(PaintAction::Surface)))
+  }
+
   pub fn pointer_button(&mut self, pressed: bool, point: Point<Logical>) -> Option<Effect> {
+    if self.closing {
+      return None;
+    }
+    if !pressed && self.paint_at(point) {
+      self.maybe_painting = None;
+      self.paint.finish_stroke();
+      return None;
+    }
     if pressed {
       let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
       if let Some(id) = maybe_hit {
+        if let Some(control) = self.controls.buttons.iter().find(|control| control.id == id)
+          && control.action == Action::Paint(PaintAction::Surface)
+        {
+          self.focus.request_focus(id);
+          self.editor.preedit.clear();
+          if self.paint.start_pointer(control.rect, point) {
+            self.maybe_painting = Some(control.rect);
+          }
+          return None;
+        }
         if let Some(control) = self.controls.buttons.iter().find(|control| control.id == id)
           && let Action::Local(LocalAction::Scrub { duration, .. }) = control.action
         {
@@ -392,6 +452,8 @@ impl App {
   pub fn window_blur(&mut self) {
     self.maybe_selecting = None;
     self.maybe_scrubbing = None;
+    self.maybe_painting = None;
+    self.paint.finish_stroke();
     self.clicks.cancel();
     self.editor.preedit.clear();
     self.username.preedit.clear();
@@ -400,7 +462,9 @@ impl App {
   pub fn wheel(&mut self, point: Point<Logical>, lines: i32) -> bool {
     if self.maybe_overlay.is_none()
       && self.editor.bounds.contains(point)
-      && (matches!(self.page, Page::Create(_)) || matches!(self.page, Page::Server(tool) if tool.with_prompt()))
+      && (self.page.is_canvas()
+        || matches!(self.page, Page::Create(_))
+        || matches!(self.page, Page::Server(tool) if tool.with_prompt()))
     {
       self.editor.scroll(&mut self.text, lines);
       true
@@ -448,6 +512,9 @@ impl App {
     modifiers: ModifiersState,
     repeat: bool,
   ) -> Option<Effect> {
+    if self.closing {
+      return None;
+    }
     let shortcut = if cfg!(target_os = "macos") {
       modifiers.super_key()
     } else {
@@ -479,7 +546,12 @@ impl App {
       Key::Named(NamedKey::Enter)
         if shortcut && self.editing_input() == Some(Input::Prompt) && self.editor.preedit.is_empty() && !repeat =>
       {
-        return self.dispatch(Action::Generate);
+        let action = if self.page.is_canvas() {
+          Action::Paint(PaintAction::Submit(PaintTask::Prompted))
+        } else {
+          Action::Generate
+        };
+        return self.dispatch(action);
       },
       Key::Named(NamedKey::Enter)
         if !repeat && self.editing_input() == Some(Input::Username) && self.username.preedit.is_empty() =>
@@ -526,6 +598,29 @@ impl App {
         self.editor_key(input, key, text, modifiers.shift_key(), shortcut);
       }
       return None;
+    }
+    if self.maybe_overlay.is_none() && self.page.is_canvas() {
+      if let Key::Character(letter) = key
+        && shortcut
+        && letter.eq_ignore_ascii_case("z")
+      {
+        let action = if modifiers.shift_key() { PaintAction::Redo } else { PaintAction::Undo };
+        return self.dispatch(Action::Paint(action));
+      }
+      if self.focus.focused().and_then(|id| self.controls.action(id)) == Some(&Action::Paint(PaintAction::Surface)) {
+        let step = if modifiers.shift_key() { 1 } else { 12 };
+        let offset = match key {
+          Key::Named(NamedKey::ArrowUp) => Some((0, -step)),
+          Key::Named(NamedKey::ArrowDown) => Some((0, step)),
+          Key::Named(NamedKey::ArrowLeft) => Some((-step, 0)),
+          Key::Named(NamedKey::ArrowRight) => Some((step, 0)),
+          _ => None,
+        };
+        if let Some((dx, dy)) = offset {
+          self.paint.move_cursor(dx, dy);
+          return None;
+        }
+      }
     }
     if let Some(menu) = self.maybe_picker {
       match key {
@@ -687,6 +782,8 @@ impl App {
       && tool.with_prompt()
     {
       self.workspace.set_tool_prompt(tool, self.editor.text());
+    } else if self.page.is_canvas() {
+      self.paint.set_prompt(self.editor.text());
     }
   }
 
@@ -702,6 +799,24 @@ impl App {
       LocalAction::Seek((f64::from(fraction) * duration as f64).round() as u64),
       Instant::now(),
     );
+    true
+  }
+
+  fn paint_at(&mut self, point: Point<Logical>) -> bool {
+    let Some(previous) = self.maybe_painting else {
+      return false;
+    };
+    let current = self.controls.buttons.iter().find(|control| control.action == Action::Paint(PaintAction::Surface));
+    if let Some(control) = current {
+      if control.rect != previous {
+        self.paint.pause_stroke();
+        self.maybe_painting = Some(control.rect);
+      }
+      self.paint.move_pointer(control.rect, point);
+    } else {
+      self.maybe_painting = None;
+      self.paint.finish_stroke();
+    }
     true
   }
 
@@ -726,6 +841,8 @@ impl App {
       Action::Navigate(page) => {
         if page != self.page {
           self.maybe_gallery_focus = None;
+          self.maybe_painting = None;
+          self.paint.finish_stroke();
           self.page = page;
           self.maybe_toast = None;
           if let Page::Create(media) = page {
@@ -735,6 +852,9 @@ impl App {
             && tool.with_prompt()
           {
             self.editor.reset(&mut self.text, self.workspace.tool_prompt(tool));
+          } else if page.is_canvas() {
+            self.editor.reset(&mut self.text, self.paint.prompt());
+            self.maybe_focus_request = Some(Action::Paint(PaintAction::Surface));
           }
         }
       },
@@ -828,8 +948,27 @@ impl App {
           return self.local_media.activate(mode, action, Instant::now()).map(Effect::LocalDialog);
         }
       },
+      Action::Paint(action) if self.page.is_canvas() => {
+        if let PaintAction::Submit(task) = action {
+          if self.workspace.can_submit_canvas() {
+            self.paint.prepare(task);
+          }
+        } else {
+          return self.paint.activate(action).map(Effect::PaintDialog);
+        }
+      },
+      Action::Paint(_) => {},
       Action::ToolOpen(tool, key) => {
         if let Some(file) = self.workspace.tool_output(tool, &key) {
+          if tool == Tool::Canvas && self.workspace.item(GalleryId::Library, &file.token).is_some() {
+            let token = file.token.clone();
+            self.workspace.request_prompt(GalleryId::Library, &token, Instant::now());
+            self.open_overlay(
+              Overlay::Media { gallery: GalleryId::Library, token, confirm_delete: false },
+              Action::ToolOpen(tool, key),
+            );
+            return None;
+          }
           return Some(Effect::OpenUrl(file.media_links.cdn_url.clone()));
         }
       },

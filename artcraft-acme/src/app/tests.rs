@@ -8,16 +8,38 @@ use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
 use crate::view_model::Media;
 
 #[test]
+fn both_canvas_pages_share_keyboard_painting_and_fit_all_layers() {
+  let mut app = App::new(Workspace::mock(), Page::Draw).unwrap();
+  for _ in 1..crate::paint::MAX_LAYERS {
+    app.dispatch(Action::Paint(PaintAction::AddLayer));
+  }
+  let frame = minimum_frame(&mut app);
+  let surface = app.controls.id(&Action::Paint(PaintAction::Surface)).unwrap();
+  assert!(find_node(&frame, Role::Canvas, "Drawing canvas").supports_action(AccessAction::Click));
+  assert!(app.focus.request_focus(surface));
+  app.key(Key::Named(NamedKey::ArrowRight), None, ModifiersState::empty(), false);
+  app.key(Key::Named(NamedKey::Space), None, ModifiersState::empty(), false);
+
+  app.dispatch(Action::Navigate(Page::EditImage));
+  let _ = minimum_frame(&mut app);
+  assert!(app.controls.id(&Action::Paint(PaintAction::Save)).is_some());
+  assert!(app.controls.id(&Action::Paint(PaintAction::Submit(PaintTask::Prompted))).is_none());
+  for region in app.controls.hit.to_flat_entries() {
+    let bounds = region.bounds;
+    assert!(bounds.origin.x.get() + bounds.size.width.get() <= t::WINDOW_MIN_WIDTH + t::LINE_W);
+    assert!(bounds.origin.y.get() + bounds.size.height.get() <= t::WINDOW_MIN_HEIGHT + t::LINE_W);
+  }
+}
+
+#[test]
 fn server_tools_fit_at_minimum_size_and_unavailable_tools_cannot_submit() {
   let mut app = App::new(Workspace::mock(), Page::ToolIndex).unwrap();
   for tool in Tool::ALL {
+    let page = Page::for_tool(tool);
     let frame = minimum_frame(&mut app);
-    let id = app
-      .controls
-      .id(&Action::Navigate(Page::Server(tool)))
-      .unwrap_or_else(|| panic!("tool missing: {tool:?}"));
+    let id = app.controls.id(&Action::Navigate(page)).unwrap_or_else(|| panic!("tool missing: {tool:?}"));
     assert!(frame.access.nodes.iter().any(|(node, _)| *node == to_access_id(id)));
-    app.dispatch(Action::Navigate(Page::Server(tool)));
+    app.dispatch(Action::Navigate(page));
     let _ = minimum_frame(&mut app);
     for region in app.controls.hit.to_flat_entries() {
       let bounds = region.bounds;

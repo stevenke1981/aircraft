@@ -21,6 +21,11 @@ pub(crate) const ACCENT_INK: ThemeColor = rgb(0x74aaff);
 pub(crate) const INVERT_FG: ThemeColor = rgb(0x0b0b0c);
 pub(crate) const BAD: ThemeColor = rgb(0xf87171);
 pub(crate) const CLEAR: ThemeColor = rgba(0, 0.0);
+pub(crate) const CANVAS_GOLD: ThemeColor = rgb(0xf2b740);
+pub(crate) const CANVAS_GREEN: ThemeColor = rgb(0x2cb67d);
+pub(crate) const CANVAS_MASK: ThemeColor = rgba(0xf95991, 0.56);
+pub(crate) const CANVAS_CHECK_LIGHT: ThemeColor = rgb(0xe0e3eb);
+pub(crate) const CANVAS_CHECK_DARK: ThemeColor = rgb(0xc7ceda);
 
 pub(crate) const WINDOW_WIDTH: f32 = 1440.0;
 pub(crate) const WINDOW_HEIGHT: f32 = 900.0;
