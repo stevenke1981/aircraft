@@ -1,0 +1,372 @@
+//! AcmeUI supplies the scene renderer. This host owns the winit window and
+//! wires its AccessKit adapter before making the window visible.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use accesskit::Affine;
+use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessWindowEvent};
+use acme_core::{CursorHint, Logical, Point};
+use acme_render_wgpu::{Renderer, SurfaceAction};
+use anyhow::{Context, Result, bail};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersState;
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+
+use crate::app::{App, Effect};
+use crate::diagnostics;
+use crate::theme as t;
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+struct Host {
+  app: App,
+  proxy: EventLoopProxy<AccessEvent>,
+  maybe_window: Option<LiveWindow>,
+  maybe_screenshot: Option<PathBuf>,
+  maybe_failure: Option<anyhow::Error>,
+}
+
+struct LiveWindow {
+  access: Adapter,
+  window: Arc<Window>,
+  renderer: Renderer,
+  pointer: Point<Logical>,
+  modifiers: ModifiersState,
+  maybe_drag_press: Option<(Instant, Point<Logical>)>,
+  ime_allowed: bool,
+}
+
+pub(crate) fn run(app: App, maybe_screenshot: Option<PathBuf>) -> Result<()> {
+  let event_loop = EventLoop::<AccessEvent>::with_user_event().build().context("create ArtCraft event loop")?;
+  let mut host =
+    Host { app, proxy: event_loop.create_proxy(), maybe_window: None, maybe_screenshot, maybe_failure: None };
+  event_loop.run_app(&mut host).context("run ArtCraft event loop")?;
+  host.maybe_failure.map_or(Ok(()), Err)
+}
+
+impl ApplicationHandler<AccessEvent> for Host {
+  fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    if self.maybe_window.is_none() {
+      match LiveWindow::new(event_loop, self.proxy.clone()) {
+        Ok(window) => self.maybe_window = Some(window),
+        Err(error) => {
+          self.maybe_failure = Some(error);
+          event_loop.exit();
+        },
+      }
+    }
+  }
+
+  fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    let Some(live) = self.maybe_window.as_mut().filter(|live| live.window.id() == id) else {
+      return;
+    };
+    live.access.process_event(&live.window, &event);
+    match live.event(event_loop, &mut self.app, event, &mut self.maybe_screenshot) {
+      Ok(()) => {},
+      Err(error) => {
+        self.maybe_failure = Some(error);
+        event_loop.exit();
+      },
+    }
+  }
+
+  fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AccessEvent) {
+    let Some(live) = self.maybe_window.as_mut().filter(|live| live.window.id() == event.window_id) else {
+      return;
+    };
+    match event.window_event {
+      AccessWindowEvent::ActionRequested(request) => {
+        if let Some(effect) = self.app.access_action(request) {
+          live.effect(event_loop, &mut self.app, effect);
+        }
+        live.window.request_redraw();
+      },
+      AccessWindowEvent::InitialTreeRequested => live.window.request_redraw(),
+      AccessWindowEvent::AccessibilityDeactivated => {},
+    }
+  }
+}
+
+impl LiveWindow {
+  fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AccessEvent>) -> Result<Self> {
+    let mut attributes = Window::default_attributes()
+      .with_title("ArtCraft")
+      .with_inner_size(LogicalSize::new(t::WINDOW_WIDTH, t::WINDOW_HEIGHT))
+      .with_min_inner_size(LogicalSize::new(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT))
+      .with_decorations(false)
+      .with_visible(false);
+    if let Some(monitor) = event_loop.primary_monitor() {
+      let scale = monitor.scale_factor();
+      let physical = monitor.size();
+      let logical = physical.to_logical::<f32>(scale);
+      let width = (logical.width - t::WINDOW_SAFE_MARGIN).clamp(t::WINDOW_MIN_WIDTH, t::WINDOW_WIDTH);
+      let height = (logical.height - t::WINDOW_SAFE_MARGIN).clamp(t::WINDOW_MIN_HEIGHT, t::WINDOW_HEIGHT);
+      let size = LogicalSize::new(width, height);
+      let actual = size.to_physical::<u32>(scale);
+      let origin = monitor.position();
+      attributes = attributes.with_inner_size(size).with_position(PhysicalPosition::new(
+        origin.x + (physical.width.saturating_sub(actual.width) / 2) as i32,
+        origin.y + (physical.height.saturating_sub(actual.height) / 3) as i32,
+      ));
+    }
+    let window = Arc::new(event_loop.create_window(attributes).context("open ArtCraft window")?);
+    let access = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
+    let size = window.inner_size();
+    let renderer =
+      pollster::block_on(Renderer::new(window.clone(), size.width, size.height, window.scale_factor() as f32))
+        .context("initialize AcmeUI wgpu renderer")?;
+    window.set_visible(true);
+    window.request_redraw();
+    Ok(Self {
+      access,
+      window,
+      renderer,
+      pointer: Point::new(0.0, 0.0),
+      modifiers: ModifiersState::empty(),
+      maybe_drag_press: None,
+      ime_allowed: false,
+    })
+  }
+
+  fn event(
+    &mut self,
+    event_loop: &ActiveEventLoop,
+    app: &mut App,
+    event: WindowEvent,
+    screenshot: &mut Option<PathBuf>,
+  ) -> Result<()> {
+    let maybe_effect = match event {
+      WindowEvent::RedrawRequested => return self.redraw(app, screenshot),
+      WindowEvent::CloseRequested => Some(Effect::Close),
+      WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+        self.resize();
+        None
+      },
+      WindowEvent::Focused(false) => {
+        app.window_blur();
+        None
+      },
+      WindowEvent::ModifiersChanged(modifiers) => {
+        self.modifiers = modifiers.state();
+        return Ok(());
+      },
+      WindowEvent::CursorMoved { position, .. } => {
+        let point = position.to_logical::<f32>(self.window.scale_factor());
+        self.pointer = Point::new(point.x, point.y);
+        let cursor = if let Some(edge) = self.resize_edge() {
+          resize_cursor(edge)
+        } else {
+          cursor_icon(app.cursor(self.pointer))
+        };
+        self.window.set_cursor(cursor);
+        if !app.pointer_move(self.pointer) {
+          return Ok(());
+        }
+        None
+      },
+      WindowEvent::CursorLeft { .. } => {
+        app.pointer_leave();
+        None
+      },
+      WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+        self.pointer_button(app, state.is_pressed())
+      },
+      WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. }
+        if app.in_title_drag(self.pointer) =>
+      {
+        self.window.show_window_menu(LogicalPosition::new(self.pointer.x.get(), self.pointer.y.get()));
+        None
+      },
+      WindowEvent::MouseWheel { delta, .. } => {
+        let lines = match delta {
+          MouseScrollDelta::LineDelta(_, y) => -y.round() as i32,
+          MouseScrollDelta::PixelDelta(pixels) => (-pixels.y / f64::from(t::BODY_SIZE)).round() as i32,
+        };
+        if !app.wheel(self.pointer, lines) {
+          return Ok(());
+        }
+        None
+      },
+      WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state.is_pressed() => {
+        app.key(event.logical_key.as_ref(), event.text.as_deref(), self.modifiers, event.repeat)
+      },
+      WindowEvent::Ime(Ime::Preedit(text, _)) => {
+        app.ime_preedit(text);
+        None
+      },
+      WindowEvent::Ime(Ime::Commit(text)) => {
+        app.ime_commit(&text);
+        None
+      },
+      WindowEvent::Ime(Ime::Disabled) => {
+        app.ime_preedit(String::new());
+        None
+      },
+      _ => return Ok(()),
+    };
+    if let Some(effect) = maybe_effect {
+      self.effect(event_loop, app, effect);
+    }
+    self.window.request_redraw();
+    Ok(())
+  }
+
+  fn redraw(&mut self, app: &mut App, screenshot: &mut Option<PathBuf>) -> Result<()> {
+    let size = self.window.inner_size();
+    if size.width == 0 || size.height == 0 {
+      return Ok(());
+    }
+    let started = Instant::now();
+    let scale = self.window.scale_factor();
+    let logical = size.to_logical::<f32>(scale);
+    app.set_maximized(self.window.is_maximized());
+    let mut frame = app.frame(logical.width, logical.height, scale as f32)?;
+    if let Some(root) = frame.access.tree.as_ref().map(|tree| tree.root)
+      && let Some((_, node)) = frame.access.nodes.iter_mut().find(|(id, _)| *id == root)
+    {
+      node.set_transform(Affine::scale(scale));
+    }
+    self.access.update_if_active(|| frame.access);
+    self.sync_ime(app);
+    let scene_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let rendered = self.renderer.render_scene(&frame.scene);
+    log::debug!(
+      "ArtCraft frame {rendered:?}: {:.2} ms (scene {scene_ms:.2} ms), {} commands",
+      started.elapsed().as_secs_f64() * 1000.0,
+      frame.scene.commands().len()
+    );
+    match rendered {
+      SurfaceAction::Rendered => {
+        if let Some(path) = screenshot.take() {
+          diagnostics::write_png(&path, size.width, size.height, scale as f32, &frame.scene)?;
+        }
+      },
+      SurfaceAction::Reconfigure => {
+        self.resize();
+        self.window.request_redraw();
+      },
+      SurfaceAction::DeviceLost => {
+        self.renderer.on_device_lost().context("recover AcmeUI GPU device")?;
+        self.window.request_redraw();
+      },
+      SurfaceAction::Skip => {},
+      SurfaceAction::Exit => bail!("AcmeUI renderer stopped presenting the ArtCraft window"),
+    }
+    Ok(())
+  }
+
+  fn sync_ime(&mut self, app: &App) {
+    let editing = app.editing();
+    if editing != self.ime_allowed {
+      self.window.set_ime_allowed(editing);
+      self.ime_allowed = editing;
+    }
+    if editing {
+      let point = app.caret();
+      self.window.set_ime_cursor_area(
+        LogicalPosition::new(point.x.get(), point.y.get()),
+        LogicalSize::new(t::LINE_W, t::BODY_SIZE * t::LINE_HEIGHT),
+      );
+    }
+  }
+
+  fn effect(&self, event_loop: &ActiveEventLoop, app: &mut App, effect: Effect) {
+    match effect {
+      Effect::Close => event_loop.exit(),
+      Effect::Minimize => self.window.set_minimized(true),
+      Effect::Maximize => self.window.set_maximized(!self.window.is_maximized()),
+      Effect::OpenUrl(url) => {
+        if let Err(error) = open::that_detached(url) {
+          app.notify_error(format!("Could not open the browser: {error}"));
+        }
+      },
+    }
+  }
+
+  fn pointer_button(&mut self, app: &mut App, pressed: bool) -> Option<Effect> {
+    if pressed && let Some(edge) = self.resize_edge() {
+      if let Err(error) = self.window.drag_resize_window(edge) {
+        log::debug!("Could not start native window resize: {error}");
+      }
+      return None;
+    }
+    if pressed && app.in_title_drag(self.pointer) {
+      let now = Instant::now();
+      if self.maybe_drag_press.take().is_some_and(|(then, point)| {
+        now.duration_since(then) <= DOUBLE_CLICK
+          && (self.pointer.x.get() - point.x.get()).hypot(self.pointer.y.get() - point.y.get())
+            <= t::DOUBLE_CLICK_DISTANCE
+      }) {
+        return Some(Effect::Maximize);
+      }
+      self.maybe_drag_press = Some((now, self.pointer));
+      if let Err(error) = self.window.drag_window() {
+        log::debug!("Could not start native window drag: {error}");
+      }
+      return None;
+    }
+    app.pointer_button(pressed, self.pointer)
+  }
+
+  fn resize(&mut self) {
+    let size = self.window.inner_size();
+    self.renderer.resize(size.width, size.height, self.window.scale_factor() as f32);
+  }
+
+  fn resize_edge(&self) -> Option<ResizeDirection> {
+    if self.window.is_maximized() {
+      return None;
+    }
+    let size = self.window.inner_size().to_logical::<f32>(self.window.scale_factor());
+    let x = self.pointer.x.get();
+    let y = self.pointer.y.get();
+    let horizontal = if x < t::EDGE_GRIP {
+      -1
+    } else if x >= size.width - t::EDGE_GRIP {
+      1
+    } else {
+      0
+    };
+    let vertical = if y < t::EDGE_GRIP {
+      -1
+    } else if y >= size.height - t::EDGE_GRIP {
+      1
+    } else {
+      0
+    };
+    Some(match (horizontal, vertical) {
+      (-1, -1) => ResizeDirection::NorthWest,
+      (0, -1) => ResizeDirection::North,
+      (1, -1) => ResizeDirection::NorthEast,
+      (-1, 0) => ResizeDirection::West,
+      (1, 0) => ResizeDirection::East,
+      (-1, 1) => ResizeDirection::SouthWest,
+      (0, 1) => ResizeDirection::South,
+      (1, 1) => ResizeDirection::SouthEast,
+      _ => return None,
+    })
+  }
+}
+
+fn resize_cursor(direction: ResizeDirection) -> CursorIcon {
+  match direction {
+    ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+    ResizeDirection::West | ResizeDirection::East => CursorIcon::EwResize,
+    ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+    ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+  }
+}
+
+fn cursor_icon(hint: CursorHint) -> CursorIcon {
+  match hint {
+    CursorHint::Pointer => CursorIcon::Pointer,
+    CursorHint::Text => CursorIcon::Text,
+    _ => CursorIcon::Default,
+  }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "artcraft_acme"
+description = "ArtCraft desktop app in pure Rust with an AcmeUI-Native (wgpu) GUI"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "artcraft-acme"
+path = "src/main.rs"
+
+[dependencies]
+acme-accessibility = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-core = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-layout = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-render-cpu = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-render-wgpu = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-style = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-text = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-theme = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a" }
+acme-ui = { git = "https://github.com/stevenke1981/AcmeUI-Native", rev = "9f5254a", default-features = false }
+accesskit = "0.21"
+accesskit_winit = "0.29"
+anyhow = "1"
+arboard = { version = "3", default-features = false }
+cosmic-text = "0.14"
+env_logger = "0.11"
+log = "0.4"
+open = "5"
+png = "0.18"
+pollster = "0.4"
+unicode-segmentation = "1"
+winit = "0.30"
