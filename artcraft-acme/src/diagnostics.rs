@@ -1,21 +1,27 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use accesskit::{Action, Role, TreeUpdate};
 use acme_core::Scene;
 use acme_render_cpu::CpuRenderer;
 use anyhow::{Context, Result, ensure};
+use serde_json::json;
 
 use crate::shell::Page;
+use crate::theme as t;
 use crate::view_model::Media;
 
 pub(crate) struct Diagnostics {
   pub page: Page,
   pub maybe_screenshot: Option<PathBuf>,
+  pub maybe_access_dump: Option<PathBuf>,
   pub screenshot_exit: bool,
   pub mock: bool,
+  pub screenshot_size: (u32, u32),
+  pub screenshot_scale: f32,
 }
 
 impl Diagnostics {
@@ -32,8 +38,92 @@ impl Diagnostics {
       "ARTCRAFT_SCREENSHOT_EXIT=1 requires ARTCRAFT_SCREENSHOT"
     );
     let mock = env::var_os("ARTCRAFT_MOCK").as_deref() == Some(OsStr::new("1"));
-    Ok(Self { page, maybe_screenshot, screenshot_exit, mock })
+    let maybe_access_dump = env::var_os("ARTCRAFT_ACCESSKIT_DUMP").map(PathBuf::from);
+    let screenshot_size = match env::var_os("ARTCRAFT_SCREENSHOT_SIZE") {
+      Some(value) => {
+        let value = value.to_str().context("ARTCRAFT_SCREENSHOT_SIZE must be UTF-8")?;
+        let (width, height) = value
+          .split_once('x')
+          .context("Use WIDTHxHEIGHT for ARTCRAFT_SCREENSHOT_SIZE")?;
+        let width: u32 = width.parse().context("Invalid screenshot width")?;
+        let height: u32 = height.parse().context("Invalid screenshot height")?;
+        ensure!(
+          (t::WINDOW_MIN_WIDTH as u32..=3840).contains(&width)
+            && (t::WINDOW_MIN_HEIGHT as u32..=2160).contains(&height),
+          "Screenshot size must be between 960x640 and 3840x2160 logical pixels"
+        );
+        (width, height)
+      },
+      None => (t::WINDOW_WIDTH as u32, t::WINDOW_HEIGHT as u32),
+    };
+    let screenshot_scale = match env::var_os("ARTCRAFT_SCREENSHOT_SCALE") {
+      Some(value) => {
+        let scale: f32 = value
+          .to_str()
+          .context("ARTCRAFT_SCREENSHOT_SCALE must be UTF-8")?
+          .parse()
+          .context("Invalid screenshot scale")?;
+        ensure!((1.0..=2.0).contains(&scale), "Screenshot scale must be between 1 and 2");
+        scale
+      },
+      None => 1.0,
+    };
+    Ok(Self {
+      page,
+      maybe_screenshot,
+      maybe_access_dump,
+      screenshot_exit,
+      mock,
+      screenshot_size,
+      screenshot_scale,
+    })
   }
+}
+
+pub(crate) fn write_access(path: &Path, update: &TreeUpdate, scale: f32) -> Result<()> {
+  let actions = [
+    Action::Click,
+    Action::Focus,
+    Action::SetValue,
+    Action::SetTextSelection,
+    Action::Increment,
+    Action::Decrement,
+    Action::Expand,
+    Action::Collapse,
+  ];
+  let nodes: Vec<_> = update
+    .nodes
+    .iter()
+    .map(|(id, node)| {
+      json!({
+        "id": id.0,
+        "role": format!("{:?}", node.role()),
+        "name": node.label(),
+        "description": node.description(),
+        "value": (node.role() != Role::PasswordInput).then(|| node.value()).flatten(),
+        "bounds": node.bounds().map(|r| [r.x0, r.y0, r.x1, r.y1]),
+        "children": node.children().iter().map(|id| id.0).collect::<Vec<_>>(),
+        "actions": actions.iter().filter(|action| node.supports_action(**action))
+          .map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "disabled": node.is_disabled(),
+        "selected": node.is_selected(),
+        "toggled": node.toggled().map(|state| format!("{state:?}")),
+        "live": node.live().map(|live| format!("{live:?}")),
+      })
+    })
+    .collect();
+  let tree = json!({
+    "scale": scale,
+    "root": update.tree.as_ref().map(|tree| tree.root.0),
+    "focus": update.focus.0,
+    "nodes": nodes,
+  });
+  let file = File::create(path).with_context(|| format!("create AccessKit dump {}", path.display()))?;
+  let mut writer = BufWriter::new(file);
+  serde_json::to_writer_pretty(&mut writer, &tree).context("write AccessKit dump")?;
+  writer.flush().context("flush AccessKit dump")?;
+  log::info!("Saved ArtCraft AccessKit tree to {}", path.display());
+  Ok(())
 }
 
 pub(crate) fn write_png(path: &Path, width: u32, height: u32, scale: f32, scene: &Scene) -> Result<()> {

@@ -26,6 +26,17 @@ pub(crate) const CANVAS_GREEN: ThemeColor = rgb(0x2cb67d);
 pub(crate) const CANVAS_MASK: ThemeColor = rgba(0xf95991, 0.56);
 pub(crate) const CANVAS_CHECK_LIGHT: ThemeColor = rgb(0xe0e3eb);
 pub(crate) const CANVAS_CHECK_DARK: ThemeColor = rgb(0xc7ceda);
+pub(crate) const STAGE_BACKGROUND: ThemeColor = rgb(0x181a20);
+pub(crate) const STAGE_GRID: ThemeColor = rgba(0xa4afc0, 0.10);
+pub(crate) const STAGE_GRID_MAJOR: ThemeColor = rgba(0xa4afc0, 0.17);
+pub(crate) const STAGE_OUTLINE: ThemeColor = rgb(0xffb65c);
+pub(crate) const STAGE_AXIS_X: ThemeColor = rgb(0xff626d);
+pub(crate) const STAGE_AXIS_Y: ThemeColor = rgb(0x7ee08d);
+pub(crate) const STAGE_AXIS_Z: ThemeColor = rgb(0x6ba7ff);
+pub(crate) const STAGE_BOX: ThemeColor = rgb(0x9aafe1);
+pub(crate) const STAGE_SPHERE: ThemeColor = rgb(0x65b6a9);
+pub(crate) const STAGE_CYLINDER: ThemeColor = rgb(0xdaa768);
+pub(crate) const STAGE_PLANE: ThemeColor = rgb(0x303746);
 
 pub(crate) const WINDOW_WIDTH: f32 = 1440.0;
 pub(crate) const WINDOW_HEIGHT: f32 = 900.0;

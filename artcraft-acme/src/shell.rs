@@ -11,6 +11,7 @@ use crate::paint::{Mode as PaintMode, Paint, PaintAction};
 use crate::prompt_box;
 use crate::prompt_box::PickerMenu;
 use crate::server_tools::{self, Setting, Tool};
+use crate::stage::{Stage, StageAction};
 use crate::theme as t;
 use crate::ui::{self, Node, Toast};
 use crate::view_model::{Media, Picker};
@@ -43,6 +44,7 @@ pub(crate) struct Shell<'a> {
   pub username: &'a str,
   pub local_media: &'a LocalMedia,
   pub paint: &'a Paint,
+  pub stage: &'a Stage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +93,7 @@ pub(crate) enum Action {
   OpenAsset,
   Local(LocalAction),
   Paint(PaintAction),
+  Stage(StageAction),
   GalleryOffset(GalleryId, usize),
   MoreMedia(GalleryId, usize),
   DismissJob(GalleryId, String),
@@ -145,6 +148,7 @@ impl Shell<'_> {
       Page::Create(media) => prompt_box::view(media, workspace, self.maybe_picker, content_width, body_height),
       Page::Server(tool) => workspace.tool_view(tool, content_width, body_height),
       Page::ToolIndex => server_tools::view::index(content_width),
+      Page::Stage => self.stage.view(content_width, body_height),
       Page::EditVideo => self.local_media.view(Mode::Editor, content_width, body_height),
       Page::ExtractFrame => self.local_media.view(Mode::Frames, content_width, body_height),
       Page::Draw | Page::EditImage => {
@@ -153,7 +157,6 @@ impl Shell<'_> {
       },
       Page::Home => home(content_width),
       Page::Library => gallery::view(workspace, GalleryId::Library, content_width, body_height),
-      page => placeholder(page.label(), "This tool is available in the ArtCraft web app.", Some(page), content_width),
     };
     root.child(main.child(panel.child(body))).build()
   }
@@ -262,7 +265,6 @@ impl Shell<'_> {
   }
 
   fn nav(&self, page: Page, height: f32) -> Node {
-    let state = if page.is_placeholder() { "soon/" } else { "" };
     let label = match page {
       Page::Server(Tool::Object) => "3D Object",
       Page::Server(Tool::World) => "3D World",
@@ -270,7 +272,7 @@ impl Shell<'_> {
       _ => page.label(),
     };
     let in_index = matches!(self.page, Page::Server(tool) if !CREATE.contains(&Page::Server(tool)) && !STUDIO.contains(&Page::Server(tool)));
-    ui::nav_control(format!("nav/{state}{}", page.slug()), label, page.icon())
+    ui::nav_control(format!("nav/{}", page.slug()), label, page.icon())
       .h(Length::px(height))
       .selected(self.page == page || (page == Page::ToolIndex && in_index))
       .on_click(Action::Navigate(page))
@@ -326,10 +328,6 @@ impl Page {
       Self::ExtractFrame => "Frame Extract",
       Self::Library => "Library",
     }
-  }
-
-  pub fn is_placeholder(self) -> bool {
-    self == Self::Stage
   }
 
   pub fn is_canvas(self) -> bool {
@@ -481,22 +479,6 @@ fn home(width: f32) -> Node {
         .child(cards),
     )
     .build()
-}
-
-fn placeholder(title: &str, description: &str, maybe_page: Option<Page>, width: f32) -> Node {
-  let mut card = splash(width).child(ui::display(title)).child(ui::body(description, t::MUTED));
-  if let Some(page) = maybe_page {
-    card = card.child(
-      row().child(
-        ui::control("open-web-tool", "Open in web app")
-          .w(Length::px(t::MODEL_WIDTH))
-          .primary()
-          .leading_icon("external")
-          .on_click(Action::OpenWebTool(page)),
-      ),
-    );
-  }
-  column().key("placeholder").flex_1().items_center().justify_center().child(card).build()
 }
 
 pub(crate) fn splash(width: f32) -> acme_ui::ContainerBuilder<Action> {

@@ -13,6 +13,7 @@ mod prompt_box;
 mod render;
 mod server_tools;
 mod shell;
+mod stage;
 mod theme;
 mod ui;
 mod view_model;
@@ -20,8 +21,10 @@ mod window;
 mod workspace;
 
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::app::App;
 use crate::diagnostics::Diagnostics;
@@ -43,8 +46,36 @@ fn run() -> Result<()> {
   if diagnostics.screenshot_exit && diagnostics.mock {
     let mut app = App::new(Workspace::mock(), diagnostics.page)?;
     let path = diagnostics.maybe_screenshot.context("missing screenshot output path")?;
-    let frame = app.frame(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT, 1.0)?;
-    return diagnostics::write_png(&path, theme::WINDOW_WIDTH as u32, theme::WINDOW_HEIGHT as u32, 1.0, &frame.scene);
+    let (width, height) = diagnostics.screenshot_size;
+    let scale = diagnostics.screenshot_scale;
+    let started = Instant::now();
+    let frame = loop {
+      let frame = app.frame(width as f32, height as f32, scale)?;
+      if app.screenshot_ready()? {
+        break frame;
+      }
+      app.request_stage_frame();
+      ensure!(
+        started.elapsed() < Duration::from_secs(10),
+        "Timed out waiting for the viewport screenshot"
+      );
+      thread::sleep(Duration::from_millis(8));
+    };
+    diagnostics::write_png(
+      &path,
+      physical(width, scale),
+      physical(height, scale),
+      scale,
+      &frame.scene,
+    )?;
+    if let Some(path) = diagnostics.maybe_access_dump {
+      diagnostics::write_access(&path, &frame.access, scale)?;
+    }
+    return Ok(());
   }
   window::run(diagnostics)
+}
+
+fn physical(logical: u32, scale: f32) -> u32 {
+  (logical as f32 * scale).round() as u32
 }

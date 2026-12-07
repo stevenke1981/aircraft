@@ -23,6 +23,7 @@ use crate::diagnostics::{self, Diagnostics};
 use crate::local_media::{Dialog as LocalDialog, Mode as LocalMode};
 use crate::paint::Dialog as PaintDialog;
 use crate::server_tools::Tool;
+use crate::stage::StageButton;
 use crate::theme as t;
 use crate::workspace::Workspace;
 
@@ -33,6 +34,7 @@ struct Host {
   proxy: EventLoopProxy<HostEvent>,
   maybe_window: Option<LiveWindow>,
   maybe_screenshot: Option<PathBuf>,
+  maybe_access_dump: Option<PathBuf>,
   screenshot_exit: bool,
   maybe_failure: Option<anyhow::Error>,
   maybe_repaint_at: Option<Instant>,
@@ -70,6 +72,7 @@ pub(crate) fn run(diagnostics: Diagnostics) -> Result<()> {
     proxy,
     maybe_window: None,
     maybe_screenshot: diagnostics.maybe_screenshot,
+    maybe_access_dump: diagnostics.maybe_access_dump,
     screenshot_exit: diagnostics.screenshot_exit,
     maybe_failure: None,
     maybe_repaint_at: None,
@@ -116,10 +119,15 @@ impl ApplicationHandler<HostEvent> for Host {
     };
     live.access.process_event(&live.window, &event);
     let redraw = matches!(event, WindowEvent::RedrawRequested);
-    match live.event(&mut self.app, event, &mut self.maybe_screenshot) {
+    match live.event(
+      &mut self.app,
+      event,
+      &mut self.maybe_screenshot,
+      &mut self.maybe_access_dump,
+    ) {
       Ok(()) if redraw => {
         self.maybe_update_at = self.app.deadline(Instant::now());
-        if self.screenshot_exit && self.maybe_screenshot.is_none() {
+        if self.screenshot_exit && self.maybe_screenshot.is_none() && self.maybe_access_dump.is_none() {
           event_loop.exit();
         }
       },
@@ -235,9 +243,15 @@ impl LiveWindow {
     })
   }
 
-  fn event(&mut self, app: &mut App, event: WindowEvent, screenshot: &mut Option<PathBuf>) -> Result<()> {
+  fn event(
+    &mut self,
+    app: &mut App,
+    event: WindowEvent,
+    screenshot: &mut Option<PathBuf>,
+    access_dump: &mut Option<PathBuf>,
+  ) -> Result<()> {
     let maybe_effect = match event {
-      WindowEvent::RedrawRequested => return self.redraw(app, screenshot),
+      WindowEvent::RedrawRequested => return self.redraw(app, screenshot, access_dump),
       WindowEvent::CloseRequested => Some(Effect::Close),
       WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
         self.resize();
@@ -280,12 +294,27 @@ impl LiveWindow {
         self.window.show_window_menu(LogicalPosition::new(self.pointer.x.get(), self.pointer.y.get()));
         None
       },
-      WindowEvent::MouseWheel { delta, .. } => {
-        let lines = match delta {
-          MouseScrollDelta::LineDelta(_, y) => -y.round() as i32,
-          MouseScrollDelta::PixelDelta(pixels) => (-pixels.y / f64::from(t::BODY_SIZE)).round() as i32,
+      WindowEvent::MouseInput {
+        state,
+        button: button @ (MouseButton::Right | MouseButton::Middle),
+        ..
+      } => {
+        let button = if button == MouseButton::Right {
+          StageButton::Orbit
+        } else {
+          StageButton::Pan
         };
-        if !app.wheel(self.pointer, lines) {
+        if !app.stage_button(button, state.is_pressed(), self.pointer) {
+          return Ok(());
+        }
+        None
+      },
+      WindowEvent::MouseWheel { delta, .. } => {
+        let steps = match delta {
+          MouseScrollDelta::LineDelta(_, y) => y,
+          MouseScrollDelta::PixelDelta(pixels) => (pixels.y / f64::from(t::BODY_SIZE)) as f32,
+        };
+        if !app.stage_wheel(self.pointer, steps) && !app.wheel(self.pointer, -steps.round() as i32) {
           return Ok(());
         }
         None
@@ -314,7 +343,12 @@ impl LiveWindow {
     Ok(())
   }
 
-  fn redraw(&mut self, app: &mut App, screenshot: &mut Option<PathBuf>) -> Result<()> {
+  fn redraw(
+    &mut self,
+    app: &mut App,
+    screenshot: &mut Option<PathBuf>,
+    access_dump: &mut Option<PathBuf>,
+  ) -> Result<()> {
     let size = self.window.inner_size();
     if size.width == 0 || size.height == 0 {
       app.advance(Instant::now());
@@ -325,12 +359,12 @@ impl LiveWindow {
     let logical = size.to_logical::<f32>(scale);
     app.set_maximized(self.window.is_maximized());
     let mut frame = app.frame(logical.width, logical.height, scale as f32)?;
+    app.request_stage_frame();
     if let Some(root) = frame.access.tree.as_ref().map(|tree| tree.root)
       && let Some((_, node)) = frame.access.nodes.iter_mut().find(|(id, _)| *id == root)
     {
       node.set_transform(Affine::scale(scale));
     }
-    self.access.update_if_active(|| frame.access);
     self.sync_ime(app);
     let scene_ms = started.elapsed().as_secs_f64() * 1000.0;
     let rendered = self.renderer.render_scene(&frame.scene);
@@ -341,8 +375,13 @@ impl LiveWindow {
     );
     match rendered {
       SurfaceAction::Rendered => {
-        if let Some(path) = screenshot.take() {
-          diagnostics::write_png(&path, size.width, size.height, scale as f32, &frame.scene)?;
+        if (screenshot.is_some() || access_dump.is_some()) && app.screenshot_ready()? {
+          if let Some(path) = screenshot.take() {
+            diagnostics::write_png(&path, size.width, size.height, scale as f32, &frame.scene)?;
+          }
+          if let Some(path) = access_dump.take() {
+            diagnostics::write_access(&path, &frame.access, scale as f32)?;
+          }
         }
       },
       SurfaceAction::Reconfigure => {
@@ -356,6 +395,7 @@ impl LiveWindow {
       SurfaceAction::Skip => {},
       SurfaceAction::Exit => bail!("AcmeUI renderer stopped presenting the ArtCraft window"),
     }
+    self.access.update_if_active(|| frame.access);
     Ok(())
   }
 

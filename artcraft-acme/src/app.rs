@@ -25,6 +25,7 @@ use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
 use crate::server_tools::{self, Tool};
 use crate::shell::{Action, Page, Shell};
+use crate::stage::{Field, Stage, StageAction, StageButton};
 use crate::theme as t;
 use crate::ui::Toast;
 use crate::ui::icons::Icons;
@@ -39,6 +40,7 @@ pub(crate) struct App {
   workspace: Workspace,
   local_media: LocalMedia,
   paint: Paint,
+  stage: Stage,
   page: Page,
   sidebar: bool,
   maximized: bool,
@@ -58,6 +60,8 @@ pub(crate) struct App {
   editor: PromptEditor,
   username: PromptEditor,
   password: SecretEditor,
+  number: PromptEditor,
+  maybe_stage_edit: Option<StageEdit>,
   retained: RetainedTree,
   controls: Controls,
   focus: FocusManager,
@@ -73,6 +77,12 @@ enum Input {
   Prompt,
   Username,
   Password,
+  Stage,
+}
+
+struct StageEdit {
+  field: Field,
+  original: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,10 +123,12 @@ impl App {
     }
     let mut username = PromptEditor::username(&mut text);
     username.reset(&mut text, "");
+    let number = PromptEditor::number(&mut text);
     Ok(Self {
       workspace,
       local_media: LocalMedia::new(),
       paint: Paint::new()?,
+      stage: Stage::new()?,
       page,
       sidebar: true,
       maximized: false,
@@ -125,7 +137,7 @@ impl App {
       maybe_overlay: None,
       maybe_return_focus: None,
       maybe_toast: None,
-      maybe_focus_request: None,
+      maybe_focus_request: (page == Page::Stage).then_some(Action::Stage(StageAction::Viewport)),
       maybe_gallery_focus: None,
       theme: t::artcraft(),
       icons: Icons::new()?,
@@ -136,6 +148,8 @@ impl App {
       editor,
       username,
       password: SecretEditor::new(),
+      number,
+      maybe_stage_edit: None,
       retained: RetainedTree::new(),
       controls: Controls::default(),
       focus: FocusManager::new(),
@@ -159,6 +173,7 @@ impl App {
       username: &self.username.text(),
       local_media: &self.local_media,
       paint: &self.paint,
+      stage: &self.stage,
     }
     .view(&mut self.workspace, width, height);
     let roots = std::slice::from_ref(&node);
@@ -195,6 +210,13 @@ impl App {
     let (layout, snapshot) = (&cached.root, &cached.snapshot);
     let previously_focused = self.focus.focused().and_then(|id| self.controls.action(id)).cloned();
     self.controls = Controls::collect(&node, layout, snapshot);
+    let maybe_stage_rect = self
+      .controls
+      .buttons
+      .iter()
+      .find(|control| control.action == Action::Stage(StageAction::Viewport))
+      .map(|control| control.rect);
+    self.stage.layout(maybe_stage_rect, scale);
     let modal = self.maybe_overlay.is_some();
     self.focus.set_order(self.controls.buttons.iter().filter_map(|item| {
       (!modal || !matches!(item.action, Action::Minimize | Action::Maximize | Action::Close))
@@ -246,6 +268,10 @@ impl App {
       editor: &mut self.editor,
       username: &mut self.username,
       password: &mut self.password,
+      maybe_stage_editor: self
+        .maybe_stage_edit
+        .as_ref()
+        .map(|edit| (edit.field, &mut self.number)),
       icons: &self.icons,
       scale,
       maybe_hover: self.clicks.hovered(),
@@ -269,15 +295,33 @@ impl App {
     if let Some(prompt) = self.controls.buttons.iter().find(|item| item.action == Action::EditPrompt) {
       self.editor.add_text_ranges(&mut access, to_access_id(prompt.id));
     }
-    let scene = painter.finish_checked().map_err(|error| anyhow!("assemble ArtCraft scene: {error:?}"))?;
+    if let Some(edit) = &self.maybe_stage_edit
+      && let Some(id) = self
+        .controls
+        .id(&Action::Stage(StageAction::Edit(edit.field)))
+        .filter(|id| Some(*id) == maybe_focus)
+    {
+      self.number.add_text_ranges(&mut access, to_access_id(id));
+      if let Some((_, field)) = access.nodes.iter_mut().find(|(node, _)| *node == to_access_id(id)) {
+        field.set_value(self.number.text());
+      }
+    }
+    let scene = painter
+      .finish_checked()
+      .map_err(|error| anyhow!("assemble ArtCraft scene: {error:?}"))?;
     Ok(Frame { scene, access })
   }
 
   pub fn advance(&mut self, now: Instant) {
     self.workspace.frame(self.page, now);
-    self
-      .local_media
-      .frame(self.page.local_mode().filter(|_| !self.closing && self.maybe_overlay.is_none()), now);
+    self.stage.poll();
+    self.local_media.frame(
+      self
+        .page
+        .local_mode()
+        .filter(|_| !self.closing && self.maybe_overlay.is_none()),
+      now,
+    );
     let canvas_visible = self.page.is_canvas() && !self.closing && self.maybe_overlay.is_none();
     if let Some(request) = self.paint.frame(canvas_visible)
       && !self.closing
@@ -303,10 +347,30 @@ impl App {
       .into_iter()
       .chain(self.local_media.deadline(now))
       .chain(self.paint.deadline(now))
+      .chain(self.stage.deadline(now))
       .min()
   }
 
+  pub fn screenshot_ready(&self) -> Result<bool> {
+    if self.page == Page::Stage && self.maybe_overlay.is_none() {
+      self
+        .stage
+        .screenshot_ready()
+        .map_err(|error| anyhow!("3D Stage screenshot: {error}"))
+    } else {
+      Ok(true)
+    }
+  }
+
+  pub fn request_stage_frame(&mut self) {
+    if !self.closing {
+      self.stage.request_frame();
+    }
+  }
+
   pub fn request_close(&mut self) {
+    self.finish_stage_edit();
+    self.stage.cancel_gesture();
     self.closing = true;
     self.maybe_scrubbing = None;
     self.maybe_painting = None;
@@ -357,6 +421,9 @@ impl App {
   }
 
   pub fn pointer_move(&mut self, point: Point<Logical>) -> bool {
+    if self.stage.pointer_move(point) {
+      return true;
+    }
     if self.paint_at(point) {
       return true;
     }
@@ -392,6 +459,9 @@ impl App {
     if self.closing {
       return None;
     }
+    if self.stage_button(StageButton::Select, pressed, point) {
+      return None;
+    }
     if !pressed && self.paint_at(point) {
       self.maybe_painting = None;
       self.paint.finish_stroke();
@@ -399,6 +469,7 @@ impl App {
     }
     if pressed {
       let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
+      self.finish_stage_edit_if_leaving(maybe_hit);
       if let Some(id) = maybe_hit {
         if let Some(control) = self.controls.buttons.iter().find(|control| control.id == id)
           && control.action == Action::Paint(PaintAction::Surface)
@@ -419,11 +490,15 @@ impl App {
           return None;
         }
         if self.focus.request_focus(id)
+          && !self.sync_stage_edit()
           && let Some(input) = self.editing_input()
         {
           self.maybe_picker = None;
           self.move_text_pointer(input, point, false);
           self.maybe_selecting = Some(input);
+          return None;
+        }
+        if self.editing_input() == Some(Input::Stage) {
           return None;
         }
       } else {
@@ -454,9 +529,27 @@ impl App {
     self.maybe_scrubbing = None;
     self.maybe_painting = None;
     self.paint.finish_stroke();
+    self.stage.cancel_gesture();
     self.clicks.cancel();
     self.editor.preedit.clear();
     self.username.preedit.clear();
+    self.number.preedit.clear();
+  }
+
+  pub fn stage_button(&mut self, button: StageButton, pressed: bool, point: Point<Logical>) -> bool {
+    if self.closing || self.page != Page::Stage || self.maybe_overlay.is_some() {
+      return false;
+    }
+    if pressed {
+      let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
+      if !maybe_hit.is_some_and(|id| self.controls.action(id) == Some(&Action::Stage(StageAction::Viewport))) {
+        return false;
+      }
+      self.finish_stage_edit();
+      self.focus_action(&Action::Stage(StageAction::Viewport));
+      self.clicks.cancel();
+    }
+    self.stage.pointer_button(button, pressed, point)
   }
 
   pub fn wheel(&mut self, point: Point<Logical>, lines: i32) -> bool {
@@ -473,15 +566,22 @@ impl App {
     }
   }
 
+  pub fn stage_wheel(&mut self, point: Point<Logical>, steps: f32) -> bool {
+    self.page == Page::Stage && self.maybe_overlay.is_none() && self.stage.wheel(point, steps)
+  }
+
   pub fn editing(&self) -> bool {
-    matches!(self.editing_input(), Some(Input::Prompt | Input::Username))
+    matches!(
+      self.editing_input(),
+      Some(Input::Prompt | Input::Username | Input::Stage)
+    )
   }
 
   pub fn caret(&self) -> Point<Logical> {
-    if self.editing_input() == Some(Input::Username) {
-      self.username.caret()
-    } else {
-      self.editor.caret()
+    match self.editing_input() {
+      Some(Input::Username) => self.username.caret(),
+      Some(Input::Stage) => self.number.caret(),
+      _ => self.editor.caret(),
     }
   }
 
@@ -489,6 +589,7 @@ impl App {
     match self.editing_input() {
       Some(Input::Prompt) => self.editor.preedit = preedit,
       Some(Input::Username) => self.username.preedit = one_line(&preedit),
+      Some(Input::Stage) => self.number.preedit = one_line(&preedit),
       _ => {},
     }
   }
@@ -496,10 +597,14 @@ impl App {
   pub fn ime_commit(&mut self, value: &str) {
     self.editor.preedit.clear();
     self.username.preedit.clear();
+    self.number.preedit.clear();
     match self.editing_input() {
       Some(Input::Prompt) if self.editor.insert(&mut self.text, value) => self.sync_prompt(),
       Some(Input::Username) => {
         self.username.insert(&mut self.text, &one_line(value));
+      },
+      Some(Input::Stage) => {
+        self.number.insert(&mut self.text, &one_line(value));
       },
       _ => {},
     }
@@ -522,7 +627,11 @@ impl App {
     };
     match key {
       Key::Named(NamedKey::Tab) => {
-        let target = self.focus.focus_next(modifiers.shift_key()).and_then(|id| self.controls.action(id));
+        self.finish_stage_edit();
+        let target = self
+          .focus
+          .focus_next(modifiers.shift_key())
+          .and_then(|id| self.controls.action(id));
         if self.maybe_picker.is_some()
           && !matches!(target, Some(Action::Choose(_, _) | Action::PickerOffset(_) | Action::TogglePicker(_)))
         {
@@ -530,6 +639,7 @@ impl App {
         }
         self.editor.preedit.clear();
         self.username.preedit.clear();
+        self.sync_stage_edit();
         return None;
       },
       Key::Named(NamedKey::Escape) if self.maybe_overlay.is_some() => {
@@ -541,6 +651,19 @@ impl App {
       },
       Key::Named(NamedKey::Escape) if self.maybe_picker.is_some() => {
         self.close_picker();
+        return None;
+      },
+      Key::Named(NamedKey::Escape) if self.maybe_stage_edit.is_some() => {
+        self.maybe_stage_edit = None;
+        self.number.preedit.clear();
+        self.focus_action(&Action::Stage(StageAction::Viewport));
+        return None;
+      },
+      Key::Named(NamedKey::Enter) if !repeat && self.maybe_stage_edit.is_some() && self.number.preedit.is_empty() => {
+        if self.commit_stage_edit() {
+          self.finish_stage_edit();
+          self.focus_action(&Action::Stage(StageAction::Viewport));
+        }
         return None;
       },
       Key::Named(NamedKey::Enter)
@@ -598,6 +721,21 @@ impl App {
         self.editor_key(input, key, text, modifiers.shift_key(), shortcut);
       }
       return None;
+    }
+    if self.page == Page::Stage && self.maybe_overlay.is_none() {
+      let focused = self.focus.focused().and_then(|id| self.controls.action(id));
+      if let (Some(Action::Stage(StageAction::Select(id))), Key::Named(key)) = (focused, &key)
+        && !shortcut
+        && !modifiers.alt_key()
+        && let Some(next) = self.stage.step_outliner(id, *key)
+      {
+        self.maybe_focus_request = Some(Action::Stage(StageAction::Select(next)));
+        return None;
+      }
+      let viewport_focused = focused == Some(&Action::Stage(StageAction::Viewport));
+      if self.stage.key(&key, modifiers, shortcut, repeat, viewport_focused) {
+        return None;
+      }
     }
     if self.maybe_overlay.is_none() && self.page.is_canvas() {
       if let Key::Character(letter) = key
@@ -664,7 +802,14 @@ impl App {
         })));
       },
       (AccessAction::Focus, _) => {
+        self.finish_stage_edit_if_leaving(Some(id));
         self.focus.request_focus(id);
+        self.sync_stage_edit();
+      },
+      (AccessAction::Click, Action::Stage(StageAction::Edit(_))) => {
+        self.finish_stage_edit_if_leaving(Some(id));
+        self.focus.request_focus(id);
+        self.sync_stage_edit();
       },
       (AccessAction::Click, action) => {
         self.focus.request_focus(id);
@@ -687,10 +832,36 @@ impl App {
           self.username.reset(&mut self.text, &one_line(&text));
         }
       },
+      (AccessAction::SetValue, Action::Stage(StageAction::Edit(field))) => {
+        self.finish_stage_edit_if_leaving(Some(id));
+        let value = match request.data {
+          Some(ActionData::Value(value)) => Some(value.into_string()),
+          Some(ActionData::NumericValue(value)) => Some(value.to_string()),
+          _ => None,
+        };
+        if let Some(value) = value {
+          self.stage.cancel_gesture();
+          if self.stage.set_number(field, &value)
+            && let Some(edit) = &mut self.maybe_stage_edit
+            && let Some(value) = self.stage.field_value(field)
+          {
+            edit.original = value;
+            self.number.reset(&mut self.text, &edit.original);
+          }
+        }
+      },
       (AccessAction::SetTextSelection, Action::EditPrompt) => {
         if let Some(ActionData::SetTextSelection(selection)) = request.data {
           self.focus.request_focus(id);
           self.editor.set_access_selection(&selection);
+        }
+      },
+      (AccessAction::SetTextSelection, Action::Stage(StageAction::Edit(_))) => {
+        if let Some(ActionData::SetTextSelection(selection)) = request.data {
+          self.finish_stage_edit_if_leaving(Some(id));
+          self.focus.request_focus(id);
+          self.sync_stage_edit();
+          self.number.set_access_selection(&selection);
         }
       },
       _ => {},
@@ -707,6 +878,11 @@ impl App {
       Action::EditPrompt => Some(Input::Prompt),
       Action::EditUsername => Some(Input::Username),
       Action::EditPassword => Some(Input::Password),
+      Action::Stage(StageAction::Edit(field))
+        if self.maybe_stage_edit.as_ref().is_some_and(|edit| edit.field == *field) =>
+      {
+        Some(Input::Stage)
+      },
       _ => None,
     }
   }
@@ -716,11 +892,16 @@ impl App {
       Input::Prompt => self.editor.pointer(&mut self.text, point, drag),
       Input::Username => self.username.pointer(&mut self.text, point, drag),
       Input::Password => self.password.pointer(point, drag),
+      Input::Stage => self.number.pointer(&mut self.text, point, drag),
     }
   }
 
   fn editor_key(&mut self, input: Input, key: Key<&str>, printable: Option<&str>, shift: bool, shortcut: bool) {
-    let editor = if input == Input::Username { &mut self.username } else { &mut self.editor };
+    let editor = match input {
+      Input::Username => &mut self.username,
+      Input::Stage => &mut self.number,
+      _ => &mut self.editor,
+    };
     if !editor.preedit.is_empty() {
       return;
     }
@@ -837,12 +1018,16 @@ impl App {
     if action != Action::EditUsername {
       self.username.preedit.clear();
     }
+    if !matches!(action, Action::Stage(StageAction::Edit(_))) {
+      self.finish_stage_edit();
+    }
     match action {
       Action::Navigate(page) => {
         if page != self.page {
           self.maybe_gallery_focus = None;
           self.maybe_painting = None;
           self.paint.finish_stroke();
+          self.stage.cancel_gesture();
           self.page = page;
           self.maybe_toast = None;
           if let Page::Create(media) = page {
@@ -855,6 +1040,8 @@ impl App {
           } else if page.is_canvas() {
             self.editor.reset(&mut self.text, self.paint.prompt());
             self.maybe_focus_request = Some(Action::Paint(PaintAction::Surface));
+          } else if page == Page::Stage {
+            self.maybe_focus_request = Some(Action::Stage(StageAction::Viewport));
           }
         }
       },
@@ -904,6 +1091,10 @@ impl App {
       },
       Action::Resource(resource) => return Some(Effect::OpenUrl(resource.url().into())),
       Action::OpenWebTool(page) => return Some(Effect::OpenUrl(page.web_url().into())),
+      Action::Stage(action) if self.page == Page::Stage && self.maybe_overlay.is_none() => {
+        self.stage.activate(action)
+      },
+      Action::Stage(_) => {},
       Action::Minimize => return Some(Effect::Minimize),
       Action::Maximize => return Some(Effect::Maximize),
       Action::Close => return Some(Effect::Close),
@@ -1058,6 +1249,7 @@ impl App {
       Overlay::SignIn if !self.workspace.login.busy() => Action::SignInBrowser,
       _ => Action::CloseOverlay,
     };
+    self.stage.cancel_gesture();
     self.maybe_overlay = Some(overlay);
     self.maybe_gallery_focus = None;
     self.maybe_return_focus = Some(from);
@@ -1166,6 +1358,54 @@ impl App {
     let id = self.controls.id(action)?;
     self.focus.request_focus(id).then_some(id)
   }
+
+  fn sync_stage_edit(&mut self) -> bool {
+    let Some(Action::Stage(StageAction::Edit(field))) = self.focus.focused().and_then(|id| self.controls.action(id))
+    else {
+      return false;
+    };
+    if self.maybe_stage_edit.as_ref().is_some_and(|edit| edit.field == *field) {
+      return false;
+    }
+    let Some(original) = self.stage.field_value(*field) else {
+      return false;
+    };
+    self.stage.cancel_gesture();
+    self.number.reset(&mut self.text, &original);
+    self.number.select_all(&mut self.text);
+    self.maybe_stage_edit = Some(StageEdit {
+      field: *field,
+      original,
+    });
+    true
+  }
+
+  fn finish_stage_edit_if_leaving(&mut self, maybe_target: Option<NodeId>) {
+    if self.focus.focused() != maybe_target {
+      self.finish_stage_edit();
+    }
+  }
+
+  fn commit_stage_edit(&mut self) -> bool {
+    let Some(edit) = self.maybe_stage_edit.as_mut() else {
+      return true;
+    };
+    let value = self.number.text();
+    if value == edit.original {
+      return true;
+    }
+    if !self.stage.set_number(edit.field, &value) {
+      return false;
+    }
+    edit.original = value;
+    true
+  }
+
+  fn finish_stage_edit(&mut self) {
+    self.commit_stage_edit();
+    self.maybe_stage_edit = None;
+    self.number.preedit.clear();
+  }
 }
 
 fn edit_shortcut(
@@ -1191,7 +1431,11 @@ fn edit_shortcut(
     },
     "v" => {
       let value = read_clipboard()?;
-      let value = if input == Input::Username { one_line(&value) } else { value };
+      let value = if matches!(input, Input::Username | Input::Stage) {
+        one_line(&value)
+      } else {
+        value
+      };
       editor.insert(text, &value)
     },
     _ => false,

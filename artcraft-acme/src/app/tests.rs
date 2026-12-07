@@ -4,8 +4,103 @@ use accesskit::{Node, Role, TextSelection, Toggled};
 use artcraft_core::backend::wire::SessionUser;
 use artcraft_core::backend::{Event, Modality};
 use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
+use artcraft_stage::viewport::Axis;
 
+use crate::stage::FieldGroup;
 use crate::view_model::Media;
+
+#[test]
+fn stage_keyboard_edits_outliner_and_history_at_minimum_size() {
+  let mut app = App::new(Workspace::mock(), Page::Stage).unwrap();
+  let mut frame = app.frame(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT, 1.5).unwrap();
+  let surface = &Action::Stage(StageAction::Viewport);
+  let field = Action::Stage(StageAction::Edit(Field {
+    group: FieldGroup::Position,
+    axis: Axis::X,
+  }));
+  let shortcut = if cfg!(target_os = "macos") {
+    ModifiersState::SUPER
+  } else {
+    ModifiersState::CONTROL
+  };
+  assert_eq!(frame.access.focus, to_access_id(app.controls.id(surface).unwrap()));
+  assert!(find_node(&frame, Role::Canvas, "3D viewport").supports_action(AccessAction::Focus));
+  assert!(find_node(&frame, Role::ListBox, "Scene objects").bounds().is_some());
+  let inspector = find_node(&frame, Role::Group, "Inspector").bounds().unwrap();
+  assert!(inspector.y1 <= f64::from(t::WINDOW_MIN_HEIGHT - t::SM));
+  for control in &app.controls.buttons {
+    let rect = control.rect;
+    assert!(
+      rect.origin.x.get() >= 0.0 && rect.origin.x.get() + rect.size.width.get() <= t::WINDOW_MIN_WIDTH + t::LINE_W,
+      "{:?} {rect:?}",
+      control.action
+    );
+    assert!(
+      rect.origin.y.get() >= 0.0 && rect.origin.y.get() + rect.size.height.get() <= t::WINDOW_MIN_HEIGHT + t::LINE_W,
+      "{:?} {rect:?}",
+      control.action
+    );
+  }
+
+  let box_row = app
+    .controls
+    .id(&Action::Stage(StageAction::Select("box".into())))
+    .unwrap();
+  app.access_action(ActionRequest {
+    action: AccessAction::Focus,
+    target: to_access_id(box_row),
+    data: None,
+  });
+  app.key(Key::Named(NamedKey::ArrowDown), None, ModifiersState::empty(), false);
+  frame = minimum_frame(&mut app);
+  let sphere_row = app
+    .controls
+    .id(&Action::Stage(StageAction::Select("sphere".into())))
+    .unwrap();
+  assert_eq!(frame.access.focus, to_access_id(sphere_row));
+  let sphere = frame
+    .access
+    .nodes
+    .iter()
+    .find(|(id, _)| *id == to_access_id(sphere_row))
+    .unwrap();
+  assert_eq!(sphere.1.is_selected(), Some(true));
+
+  let initial = find_node(&frame, Role::TextInput, "Position X")
+    .value()
+    .unwrap()
+    .to_owned();
+  let field_access = to_access_id(app.controls.id(&field).unwrap());
+  app.access_action(ActionRequest {
+    action: AccessAction::Focus,
+    target: field_access,
+    data: None,
+  });
+  app.ime_commit("2.75");
+  frame = minimum_frame(&mut app);
+  assert_eq!(find_node(&frame, Role::TextInput, "Position X").value(), Some("2.75"));
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+
+  app.dispatch(Action::Navigate(Page::Home));
+  minimum_frame(&mut app);
+  app.dispatch(Action::Navigate(Page::Stage));
+  frame = minimum_frame(&mut app);
+  assert_eq!(frame.access.focus, to_access_id(app.controls.id(surface).unwrap()));
+  assert_eq!(find_node(&frame, Role::TextInput, "Position X").value(), Some("2.75"));
+  app.key(Key::Character("z"), None, shortcut, false);
+  frame = minimum_frame(&mut app);
+  assert_eq!(
+    find_node(&frame, Role::TextInput, "Position X").value(),
+    Some(initial.as_str())
+  );
+  app.key(Key::Character("Z"), None, shortcut | ModifiersState::SHIFT, false);
+  app.key(Key::Character("l"), None, ModifiersState::empty(), false);
+  frame = minimum_frame(&mut app);
+  let locked = find_node(&frame, Role::TextInput, "Position X");
+  assert!(locked.is_disabled());
+  assert!(!locked.supports_action(AccessAction::SetValue));
+  assert_eq!(locked.value(), Some("2.75"));
+}
 
 #[test]
 fn both_canvas_pages_share_keyboard_painting_and_fit_all_layers() {

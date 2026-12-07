@@ -16,6 +16,7 @@ use crate::editor::secret::SecretEditor;
 use crate::local_media::LocalAction;
 use crate::paint::PaintAction;
 use crate::shell::{Action, Page};
+use crate::stage::{Field, StageAction};
 use crate::theme as t;
 use crate::ui::Node;
 use crate::ui::icons::Icons;
@@ -30,6 +31,9 @@ pub(crate) struct Controls {
   maybe_options: Option<NodeId>,
   maybe_heading: Option<NodeId>,
   maybe_dialog: Option<NodeId>,
+  maybe_stage_outliner: Option<NodeId>,
+  maybe_stage_objects: Option<NodeId>,
+  maybe_stage_inspector: Option<NodeId>,
 }
 
 pub(crate) struct Control {
@@ -45,6 +49,7 @@ pub(crate) struct Draw<'a> {
   pub editor: &'a mut PromptEditor,
   pub username: &'a mut PromptEditor,
   pub password: &'a mut SecretEditor,
+  pub maybe_stage_editor: Option<(Field, &'a mut PromptEditor)>,
   pub icons: &'a Icons,
   pub scale: f32,
   pub maybe_hover: Option<NodeId>,
@@ -91,6 +96,27 @@ impl Controls {
         },
         WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "dialog") => {
           self.maybe_dialog = Some(layout.id);
+          None
+        },
+        WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "stage-outliner") => {
+          self.maybe_stage_outliner = Some(layout.id);
+          None
+        },
+        WidgetNode::Column(column)
+          if column
+            .key
+            .as_ref()
+            .is_some_and(|key| key.as_str() == "stage-object-list") =>
+        {
+          self.maybe_stage_objects = Some(layout.id);
+          None
+        },
+        WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "stage-inspector") => {
+          self.maybe_stage_inspector = Some(layout.id);
+          None
+        },
+        WidgetNode::Row(row) if row.key.as_ref().is_some_and(|key| key.as_str() == "stage-title") => {
+          self.maybe_heading = layout.children.first().map(|child| child.id);
           None
         },
         WidgetNode::Label(label) if label.font_size == Some(t::DISPLAY_SIZE) => {
@@ -150,7 +176,26 @@ impl Draw<'_> {
             theme_color(if focused { t::ACCENT_INK } else { t::CONTROL_EDGE }),
           );
           let field = inset(rect, t::MD, t::SM);
-          if input.disabled
+          if let Some(Action::Stage(StageAction::Edit(which))) = &input.message {
+            let field = inset(
+              rect,
+              t::XS,
+              (rect.size.height.get() - t::BODY_SIZE * t::LINE_HEIGHT) * 0.5,
+            );
+            if focused
+              && let Some((active, editor)) = &mut self.maybe_stage_editor
+              && which == active
+            {
+              editor.paint(painter, self.text, field, true, self.scale)?;
+            } else {
+              let ink = if input.disabled { t::MUTED } else { t::INK };
+              let style = TextStyle {
+                truncate: true,
+                ..TextStyle::body(ink)
+              };
+              self.text.paint(painter, key, field, &input.value, style, self.scale)?;
+            }
+          } else if input.disabled
             && let Some(placeholder) = &input.placeholder
           {
             self.text.paint(painter, key, field, placeholder, TextStyle::body(t::MUTED), self.scale)?;
@@ -234,11 +279,12 @@ impl Draw<'_> {
         theme_color(ink),
       );
     }
-    let soon = key.starts_with("nav/soon/");
-    let left = if button.leading_icon.is_some() { t::MD + t::ICON + t::SM } else { t::SM };
-    let right = if soon {
-      t::CAPTION_W
-    } else if maybe_trailing.is_some() {
+    let left = if button.leading_icon.is_some() {
+      t::MD + t::ICON + t::SM
+    } else {
+      t::SM
+    };
+    let right = if maybe_trailing.is_some() {
       t::MD + t::ICON_SMALL + t::XS
     } else {
       t::SM
@@ -259,17 +305,9 @@ impl Draw<'_> {
       truncate: true,
       ..TextStyle::body(ink)
     };
-    self.text.paint(painter, id.get() * 4, label_rect, &button.label, style, self.scale)?;
-    if soon {
-      self.text.paint(
-        painter,
-        id.get() * 4 + 1,
-        Rect::new(x + w - t::CAPTION_W, y, t::CAPTION_W - t::SM, h),
-        "SOON",
-        TextStyle { size: t::HUD_SIZE, align: TextAlign::Right, ..TextStyle::body(t::MUTED) },
-        self.scale,
-      )?;
-    }
+    self
+      .text
+      .paint(painter, id.get() * 4, label_rect, &button.label, style, self.scale)?;
     Ok(())
   }
 
@@ -321,6 +359,18 @@ pub(crate) fn accessibility(
       access.set_role(Role::Heading);
       access.set_level(1);
     }
+    if Some(*id) == controls.maybe_stage_outliner.map(to_access_id) {
+      access.set_role(Role::Group);
+      access.set_label("Outliner");
+    }
+    if Some(*id) == controls.maybe_stage_objects.map(to_access_id) {
+      access.set_role(Role::ListBox);
+      access.set_label("Scene objects");
+    }
+    if Some(*id) == controls.maybe_stage_inspector.map(to_access_id) {
+      access.set_role(Role::Group);
+      access.set_label("Inspector");
+    }
     if matches!(access.role(), Role::Label | Role::Heading)
       && access.label().is_none()
       && let Some(value) = access.value().map(str::to_owned)
@@ -340,6 +390,24 @@ pub(crate) fn accessibility(
         access.add_action(AccessAction::SetValue);
       },
       Some(Action::EditUsername) => access.add_action(AccessAction::SetValue),
+      Some(Action::Stage(StageAction::Edit(_))) => {
+        access.set_role(Role::TextInput);
+        access.add_action(AccessAction::SetValue);
+      },
+      Some(Action::Stage(StageAction::Viewport)) => {
+        access.set_role(Role::Canvas);
+        access.set_label("3D viewport");
+        access.remove_action(AccessAction::Click);
+        access.set_description(concat!(
+          "Arrow keys orbit. Shift and arrow keys pan. Plus and minus zoom. F frames the selected object. ",
+          "Q selects, W moves, E rotates and R scales. X, Y or Z chooses an axis. Brackets nudge the selection."
+        ));
+      },
+      Some(Action::Stage(StageAction::Select(_))) => {
+        access.set_role(Role::ListBoxOption);
+        access.set_selected(access.toggled() == Some(Toggled::True));
+        access.clear_toggled();
+      },
       Some(Action::EditPassword) => {
         access.set_role(Role::PasswordInput);
         access.clear_value();
@@ -383,10 +451,11 @@ pub(crate) fn accessibility(
       Some(Action::Navigate(target)) if access.role() == Role::Tab => {
         access.set_role(Role::Button);
         access.clear_selected();
-        access.set_toggled(if view.page == *target { Toggled::True } else { Toggled::False });
-        if target.is_placeholder() {
-          access.set_description("Coming soon in the desktop app");
-        }
+        access.set_toggled(if view.page == *target {
+          Toggled::True
+        } else {
+          Toggled::False
+        });
       },
       _ => {},
     }

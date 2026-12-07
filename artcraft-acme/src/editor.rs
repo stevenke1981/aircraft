@@ -39,6 +39,10 @@ impl PromptEditor {
     Self::with_image_id(text, EDITOR_IMAGE + 2)
   }
 
+  pub fn number(text: &mut TextSystem) -> Self {
+    Self::with_image_id(text, EDITOR_IMAGE + 4)
+  }
+
   fn with_image_id(text: &mut TextSystem, image_id: u64) -> Self {
     let buffer = Buffer::new(&mut text.fonts, Metrics::new(t::BODY_SIZE, t::BODY_SIZE * t::LINE_HEIGHT));
     Self {
