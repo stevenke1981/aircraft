@@ -93,3 +93,32 @@ cargo run -p artcraft_acme
 - `PASS` 獨立審查核對 XYZ 順序、文件邊界、拖曳歷史、相機選擇與 Web 時間軸相容性。實作保留無法解析的相機與物件，也明確拒絕匯出 Web 重開後會被關鍵影格或動畫片段覆蓋的編輯。
 - release 基準於 Ryzen 9 3900X 各量測 15 次。10,000 節點的原生文件載入中位數 13.304 ms，沿整條父子鏈換算座標 0.555 ms。2,000 節點的 Web 場景載入 17.407 ms，變換後匯出 20.059 ms。單次手勢內的 10,000 次預覽更新為 0.141 ms。量測涵蓋本機合成資料，不含資產載入、渲染與檔案 I/O。[效能記錄](target/phase4-qa/performance.log)
 - `N/A` 視窗與渲染驗收。本步交付文件模型與相容層，3D Stage 側欄保留 **SOON** 及網頁入口。
+
+## Phase 5 · 3D Stage 里程碑 2
+
+- **3D Stage** 現可直接編輯原生 `StageDocument`。初始場景的方塊、球體、圓柱和平面均由 Rust 產生網格。視窗繪製光照、深度測試格線、可見輪廓與 gizmo，頁面也保留指向 `/pagescene` 的 **Open in web app** 連結。[操作說明](README.md)
+- 視窗射線與 gizmo 命中共用投影和邏輯座標。Outliner 與視窗共用選取。移動、旋轉、縮放可切換世界／本地軸與格點吸附。拖曳預覽由 `SceneEditor` 於放開時合併成一筆變換指令。數值欄與鍵盤微調也使用同一指令。隱藏物件從選取測試排除，鎖定物件仍可檢視。帶旋轉物件的 World Scale 以選取世界軸在本地軸上的投影權重調整比例，介面會說明此近似。
+- `PASS` Windows x64、Rust 1.99。四套件通過 `--locked --offline` 建置、測試及 `clippy --all-targets --no-deps`。Stage 27 項（8 單元、19 整合）、Acme 33 項、core 50 項、native 28 項通過，native 有 1 項既有忽略。Stage 與 Acme 無新增 Clippy 警告，core 與 native 仍列既有的 `chunks_exact` 警告。[建置](target/phase5-qa/build.log) · [測試](target/phase5-qa/tests.log) · [Clippy](target/phase5-qa/clippy.log)
+- `PASS` Windows 原生視窗在 960×640 邏輯像素與 150% DPI 驗證三種 gizmo 拖曳、單步復原、鍵盤微調、數值輸入與 UIA SetValue。也驗證滑鼠與鍵盤新增／刪除、隱藏後的射線排除、鎖定後拒絕變換、Outliner 選取、世界／本地軸、吸附切換、orbit、pan、zoom，以及將選取物件置中取景。切到 Image 再回 Stage 後，兩張原生截圖的 SHA-256 一致，復原及重做仍能切換先前的旋轉值。測試視窗已關閉。[原生互動紀錄](target/phase5-qa/native-ui.json) · [切頁前](target/phase5-qa/stage-live-before-page.png) · [切頁後](target/phase5-qa/stage-live-after-page.png)
+- `PASS` 已檢視 960×640、1440×900 及最小窗 150% 的實際渲染。首輪檢查發現最小窗 Inspector 底部超界與球體被遮擋。改成最小窗雙欄 Outliner、調整球體位置及淡化格線後，Inspector 落在邏輯座標 y319–582，側欄 Sign in 落在 y584–624。獨立視覺審查 90/100，構圖 5、文字 4、色彩 4、間距 5、互動 4、風格與用途 5，無重大缺陷。小尺寸的快捷提示字偏小，Outliner 偶爾縮略狀態文字，Inspector 保留完整狀態。[960×640](target/phase5-qa/stage-960x640.png) · [1440×900](target/phase5-qa/stage-1440x900.png) · [最小窗 150%](target/phase5-qa/stage-960x640-dpi150.png)
+- `PASS` AccessKit dump 確認 `3D viewport` 為可聚焦 Canvas，Outliner 提供 ListBox 和選取狀態，Inspector 的九個欄位有名稱及 SetValue，旋轉含度數單位。原生 Windows UIA 實測對應的選取、焦點與數值操作。[AccessKit 960×640](target/phase5-qa/stage-960x640.json) · [AccessKit 1440×900](target/phase5-qa/stage-1440x900.json) · [AccessKit 150%](target/phase5-qa/stage-960x640-dpi150.json)
+
+### 非同步讀回與量測
+
+AcmeUI `9f5254a` 的 device／queue 為 renderer 私有欄位，公開影像介面接收 RGBA8。Stage 使用同版 wgpu `29.0.4` 的獨立裝置離屏渲染。背景執行緒重用 staging buffer，以 `map_async` 讀回，fence 等待上限 2 秒。主執行緒最多保留一筆待完成的請求，合併後續變更，長邊上限 1536 實體像素。Acme 以同一 `ImageKey` 更新貼圖。裝置或讀回失敗會在 Stage 顯示原因與重試控制。Workspace lockfile 只增加新依賴與對既有版本的引用。
+
+在 Ryzen 9 3900X、RTX 3060、Vulkan 4× MSAA 的 Windows dev build，以四個圖元在最小窗 150% DPI 持續轉動 10 秒，輸入路徑含 165 點。Stage 目標為 642×576 實體像素。以下為暖機後樣本，以毫秒計。[量測資料](target/phase5-qa/acceptance.json) · [原生事件與畫面時間](target/phase5-qa/live-stage.log)
+
+| 量測區段                          | 樣本 |    p50 |    p95 |
+| --------------------------------- | ---: | -----: | -----: |
+| GPU 提交至解除映射（含繪製與複製） |  644 |  2.319 |  3.815 |
+| Worker 整幀                       |  644 |  3.910 |  5.563 |
+| 送出 worker 請求到 UI 取得像素     |  644 | 14.270 | 16.037 |
+| 建立 Acme RGBA8 影像物件           |  644 |  0.330 |  0.404 |
+| 原生視窗繪製與呈現呼叫             |  684 | 15.210 | 16.100 |
+
+貼圖上傳包含在視窗呈現呼叫，尚無獨立上傳時間。開始到結束的程序 Private Bytes 增加 8.3 MiB，Working Set 增加 1.4 MiB。另以 1024×640、40 幀離屏測試核對列填充、遮擋、覆疊及改變尺寸，Vulkan／DX12 提交至解除映射 p95 為 2.24／1.58 ms。[Vulkan](target/phase5-qa/gpu/smoke.log) · [DX12](target/phase5-qa/gpu/dx12/smoke.log)
+
+`NOT_RUN` 實際螢幕閱讀器朗讀、其他 GPU／作業系統與後續里程碑的大型 GLB 場景。
+
+本機實作提交為 `7aebc86`、`fdc12d3`、`46e03a3`。驗收檔案在忽略的 `artcraft-acme/target/phase5-qa/`。

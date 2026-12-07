@@ -1,6 +1,6 @@
 # Native 3D Stage port plan
 
-The AcmeUI sidebar shows **3D Stage · SOON**. Select **3D Stage**, then **Open in web app** to launch the current ArtCraft editor. This plan describes the work required for a native editor. [ArtCraft 3D Stage](https://app.getartcraft.com/pagescene)
+The AcmeUI sidebar opens the native **3D Stage** editor. **Open in web app** launches the ArtCraft web editor. This plan tracks the native Stage milestones. [ArtCraft 3D Stage](https://app.getartcraft.com/pagescene)
 
 ## What the current editor does
 
