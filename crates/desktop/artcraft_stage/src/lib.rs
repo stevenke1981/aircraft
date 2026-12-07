@@ -1,0 +1,12 @@
+//! Edit and exchange ArtCraft 3D Stage documents from a UI or automation host.
+#![forbid(unsafe_code)]
+
+mod document;
+mod editor;
+pub mod web;
+
+pub use document::{
+  AssetReference, MaterialColor, NodeKind, PrimitiveKind, STAGE_VERSION, StageCamera, StageDocument, StageError,
+  StageMaterial, StageNode, StagePlaceholder, Transform,
+};
+pub use editor::{DragPreview, SceneCommand, SceneEditor, StageSession, StageTool, ViewportCamera};

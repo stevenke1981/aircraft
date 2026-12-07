@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "scene": [
+    {
+      "version": 1,
+      "position": {
+        "x": -2,
+        "y": 1.25,
+        "z": 0.25
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "scale": {
+        "x": 1,
+        "y": 1,
+        "z": 1
+      },
+      "object_name": "Old Workshop Figure",
+      "object_uuid": "db000000-0000-4000-8000-000000000005",
+      "object_user_data_name": "Legacy reference",
+      "media_file_token": "m_stagefixturelegacy0001",
+      "color": "#af96a3",
+      "metalness": 0.0,
+      "shininess": 0.3,
+      "specular": 0.2,
+      "locked": false,
+      "media_file_type": "glb"
+    },
+    {
+      "version": 1,
+      "position": {
+        "x": -2.25,
+        "y": 0.4,
+        "z": -0.4
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "scale": {
+        "x": 1,
+        "y": 1,
+        "z": 1
+      },
+      "object_name": "Box",
+      "object_uuid": "db000000-0000-4000-8000-000000000006",
+      "object_user_data_name": "Legacy block",
+      "media_file_token": "Parim",
+      "color": "#8b9d82",
+      "metalness": 0.0,
+      "shininess": 0.5,
+      "specular": 0.2,
+      "locked": false
+    }
+  ],
+  "timeline": "",
+  "skybox": "Default",
+  "camera_data": {
+    "position": {
+      "x": 4,
+      "y": 3,
+      "z": 5
+    },
+    "rotation": {
+      "_x": 0,
+      "_y": 0,
+      "_z": 0,
+      "_order": "XYZ"
+    }
+  }
+}

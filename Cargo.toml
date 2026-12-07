@@ -6,6 +6,7 @@ members = [
   "artcraft-acme", # Pure Rust desktop app on AcmeUI-Native (wgpu)
   "artcraft-native", # Pure Rust (egui) desktop app; no Tauri or webview
   "crates/desktop/artcraft_core", # UI-agnostic core shared by the native apps
+  "crates/desktop/artcraft_stage", # UI-free 3D Stage document and compatibility
   "crates/api_clients/artcraft/artcraft_api_defs",
   "crates/api_clients/artcraft/artcraft_client",
   "crates/api_clients/artcraft/artcraft_router",

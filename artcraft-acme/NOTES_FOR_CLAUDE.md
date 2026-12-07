@@ -83,3 +83,13 @@ cargo run -p artcraft_acme
 - `PASS` 獨立審查核對現行引擎分工及各里程碑，並確認 Stage 的網頁連結位於占位頁內。
 - `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 32、core 50、native 28 項通過，native 原有 1 項忽略。計畫及 README 的 25 個相對連結均可解析。效能數字是後續移植的驗收目標。[建置](target/phase3-qa/3d-build.log)、[測試](target/phase3-qa/3d-tests.log)、[Clippy](target/phase3-qa/3d-clippy.log)
 - Phase 3 四步均保留在本機 `feat/acmeui-native`，QA 成果位於忽略的 `target/phase3-qa/`。
+
+## Phase 4 · 3D Stage 里程碑 1
+
+- 新增無 UI 的 `artcraft_stage` workspace crate。原生 `StageDocument` 使用版本 1，保存穩定 ID、父子關係、局部變換、可見性、鎖定、材質、資產參照與渲染相機。座標沿用 Three.js 的右手系、Y 軸朝上及 XYZ 歐拉角弧度。文件驗證會拒絕循環、缺少父節點、重複 ID 及非有限變換。[crate 說明](../crates/desktop/artcraft_stage/README.md)
+- `SceneEditor` 提供可復原及重做的指令。選取、視窗相機、工具和拖曳預覽屬於工作階段。一次有效的拖曳只產生一筆復原紀錄，取消或沒有變更時保留既有歷史。
+- Web 相容層讀取現行與舊版 `SaveManager` 格式，保留原始 JSON、天空盒、時間軸及未辨識的物件和相機。Web 匯出可改寫能保真的欄位。階層、清單結構或動畫控制的名稱與變換等超出目前可保真範圍時，以名稱、ID 或 JSON 路徑回報，並可保存原生文件。兩份合成測試場景附有產生器與來源紀錄。[測試場景](../crates/desktop/artcraft_stage/tests/fixtures/README.md)
+- `PASS` Windows x64、Rust 1.99。四套件通過 `--locked --offline` 建置、測試與 `clippy --all-targets --no-deps`。Stage 22 項（8 單元、14 整合），Acme 32 項，core 50 項，native 28 項通過，native 另有 1 項原已忽略。新 crate 另通過 `-D warnings`。Core 與 native 仍列出既有的 `chunks_exact` 警告。格式檢查、測試資料重建檢查及 15 個文件來源連結也通過。[建置](target/phase4-qa/build.log)、[測試](target/phase4-qa/tests.log)、[Clippy](target/phase4-qa/clippy.log)、[Stage 嚴格 Clippy](target/phase4-qa/stage-strict-clippy.log)
+- `PASS` 獨立審查核對 XYZ 順序、文件邊界、拖曳歷史、相機選擇與 Web 時間軸相容性。實作保留無法解析的相機與物件，也明確拒絕匯出 Web 重開後會被關鍵影格或動畫片段覆蓋的編輯。
+- release 基準於 Ryzen 9 3900X 各量測 15 次。10,000 節點的原生文件載入中位數 13.304 ms，沿整條父子鏈換算座標 0.555 ms。2,000 節點的 Web 場景載入 17.407 ms，變換後匯出 20.059 ms。單次手勢內的 10,000 次預覽更新為 0.141 ms。量測涵蓋本機合成資料，不含資產載入、渲染與檔案 I/O。[效能記錄](target/phase4-qa/performance.log)
+- `N/A` 視窗與渲染驗收。本步交付文件模型與相容層，3D Stage 側欄保留 **SOON** 及網頁入口。
