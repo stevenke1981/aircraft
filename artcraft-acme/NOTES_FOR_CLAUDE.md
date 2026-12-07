@@ -57,3 +57,12 @@ cargo run -p artcraft_acme
 - `PASS` 三套件建置、測試與 `clippy --all-targets --no-deps`。Acme 19、core 47、native 28 項測試通過，native 原有 1 項忽略。[建置](target/phase3-qa/3a-build.log)、[測試](target/phase3-qa/3a-tests.log)、[Clippy](target/phase3-qa/3a-clippy.log)
 - `PASS` 獨立視覺 90/100，六項均達 4/5。Windows 960×640 邏輯像素、150% DPI 以 Enter 切換角度後焦點留在同一個設定鍵。最小視窗顯示最近兩筆工作，大畫面可見縮圖與三種樣本狀態。四個暖畫面樣本的 p95 為 307.32 ms，包含調整視窗尺寸，僅供後續量測比較。[Windows](target/phase3-qa/3a-windows-min.png)、[樣本狀態](target/phase3-qa/3a-image-angles.png)、[工具索引](target/phase3-qa/3a-tools.png)
 - `NOT_RUN` 正式登入、付費工具與遠端檔案操作。Phase 2 的 scratch 目錄已由使用者清理。
+
+## Phase 3b · 本機影音工具
+
+- Frame Extractor 可定位影片、設定影格數與間隔、瀏覽縮圖，並把播放頭所在影格存成原尺寸 PNG。Video Editor 可加入多段素材、設定入點與出點、分割、排序、刪除、復原和重做，並匯出 H.264／AAC MP4。含混合音訊來源時，無聲片段補上靜音。兩頁的播放預覽均為無聲取樣。剪輯採單軌，未移植網頁編輯器的多軌、動畫和特效。
+- 需在 `PATH` 上提供 `ffmpeg` 和 `ffprobe`。Windows 原生驗證確認缺少工具時有明確錯誤，AccessKit 可讀取文字。一般關窗會等待本機工序結束後退出。[缺少 FFmpeg](target/phase3-qa/3b-windows-no-ffmpeg.png)
+- `PASS` FFmpeg 9.1 本機測試工具 7 項。實測極短裁切僅輸出一個影格，並涵蓋截點前 1 ms、截點、片尾、時間戳偏移的來源與無聲片段。預覽及 PNG 選取當時顯示的影格。
+- `PASS` Windows 960×640、150% DPI 以兩段本機素材驗證。擷取 10 張影格並存出 320×180 PNG。影片經分割、調序、裁切與鍵盤復原／重做後，匯出 5.000 秒 H.264／AAC MP4，最後兩秒為靜音。獨立視覺 94/100，六項均至少 4/5。最小視窗同時顯示兩張擷取縮圖，其餘以按鈕巡覽。[擷取](target/phase3-qa/3b-windows-frames.png)、[剪輯](target/phase3-qa/3b-windows-editor.png)
+- `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 25、core 47、native 28 項測試通過，native 原有 1 項忽略。核心及 native 的既有 Clippy 警告仍會列出。[建置](target/phase3-qa/3b-build.log)、[測試](target/phase3-qa/3b-tests.log)、[Clippy](target/phase3-qa/3b-clippy.log)
+- 在 320×180、24 fps 素材上，8 次獨立取樣的 FFmpeg 子程序中位數為 49.11 ms，包含啟動、定位、解碼和 PNG 編碼。修正選幀的補充實測約 45–50 ms。未量測 4K、HDR 或長片的效能。

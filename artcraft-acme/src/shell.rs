@@ -5,6 +5,7 @@ use acme_style::{Styled, TextAlign};
 use acme_ui::{ButtonVariant, LabelWrap, LivePoliteness, column, label_builder, row};
 
 use crate::gallery;
+use crate::local_media::{LocalAction, LocalMedia, Mode};
 use crate::overlay::Overlay;
 use crate::prompt_box;
 use crate::prompt_box::PickerMenu;
@@ -39,6 +40,7 @@ pub(crate) struct Shell<'a> {
   pub maybe_toast: Option<&'a Toast>,
   pub maybe_overlay: Option<&'a Overlay>,
   pub username: &'a str,
+  pub local_media: &'a LocalMedia,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +86,7 @@ pub(crate) enum Action {
   ToolOpen(Tool, String),
   ToolDownload(Tool, String),
   OpenAsset,
+  Local(LocalAction),
   GalleryOffset(GalleryId, usize),
   MoreMedia(GalleryId, usize),
   DismissJob(GalleryId, String),
@@ -138,6 +141,8 @@ impl Shell<'_> {
       Page::Create(media) => prompt_box::view(media, workspace, self.maybe_picker, content_width, body_height),
       Page::Server(tool) => workspace.tool_view(tool, content_width, body_height),
       Page::ToolIndex => server_tools::view::index(content_width),
+      Page::EditVideo => self.local_media.view(Mode::Editor, content_width, body_height),
+      Page::ExtractFrame => self.local_media.view(Mode::Frames, content_width, body_height),
       Page::Home => home(content_width),
       Page::Library => gallery::view(workspace, GalleryId::Library, content_width, body_height),
       page => placeholder(page.label(), "This tool is available in the ArtCraft web app.", Some(page), content_width),
@@ -310,7 +315,15 @@ impl Page {
   }
 
   pub fn is_placeholder(self) -> bool {
-    matches!(self, Self::EditImage | Self::Stage | Self::EditVideo | Self::ExtractFrame)
+    matches!(self, Self::EditImage | Self::Stage)
+  }
+
+  pub fn local_mode(self) -> Option<Mode> {
+    match self {
+      Self::EditVideo => Some(Mode::Editor),
+      Self::ExtractFrame => Some(Mode::Frames),
+      _ => None,
+    }
   }
 
   pub fn web_url(self) -> &'static str {

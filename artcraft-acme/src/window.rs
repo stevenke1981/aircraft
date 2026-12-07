@@ -20,6 +20,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::app::{App, Effect};
 use crate::diagnostics::{self, Diagnostics};
+use crate::local_media::{Dialog as LocalDialog, Mode as LocalMode};
 use crate::server_tools::Tool;
 use crate::theme as t;
 use crate::workspace::Workspace;
@@ -114,7 +115,7 @@ impl ApplicationHandler<HostEvent> for Host {
     };
     live.access.process_event(&live.window, &event);
     let redraw = matches!(event, WindowEvent::RedrawRequested);
-    match live.event(event_loop, &mut self.app, event, &mut self.maybe_screenshot) {
+    match live.event(&mut self.app, event, &mut self.maybe_screenshot) {
       Ok(()) if redraw => {
         self.maybe_update_at = self.app.deadline(Instant::now());
         if self.screenshot_exit && self.maybe_screenshot.is_none() {
@@ -129,7 +130,7 @@ impl ApplicationHandler<HostEvent> for Host {
     }
   }
 
-  fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
+  fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: HostEvent) {
     let event = match event {
       HostEvent::Accessibility(event) => event,
       HostEvent::Repaint => {
@@ -147,7 +148,7 @@ impl ApplicationHandler<HostEvent> for Host {
     match event.window_event {
       AccessWindowEvent::ActionRequested(request) => {
         if let Some(effect) = self.app.access_action(request) {
-          live.effect(event_loop, &mut self.app, effect);
+          live.effect(&mut self.app, effect);
         }
         live.window.request_redraw();
       },
@@ -168,6 +169,10 @@ impl ApplicationHandler<HostEvent> for Host {
     }
     if needs_update || needs_repaint {
       self.wake();
+    }
+    if self.app.can_close() {
+      event_loop.exit();
+      return;
     }
     let next = self.maybe_update_at.into_iter().chain(self.maybe_repaint_at).min();
     event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -229,13 +234,7 @@ impl LiveWindow {
     })
   }
 
-  fn event(
-    &mut self,
-    event_loop: &ActiveEventLoop,
-    app: &mut App,
-    event: WindowEvent,
-    screenshot: &mut Option<PathBuf>,
-  ) -> Result<()> {
+  fn event(&mut self, app: &mut App, event: WindowEvent, screenshot: &mut Option<PathBuf>) -> Result<()> {
     let maybe_effect = match event {
       WindowEvent::RedrawRequested => return self.redraw(app, screenshot),
       WindowEvent::CloseRequested => Some(Effect::Close),
@@ -306,7 +305,7 @@ impl LiveWindow {
       _ => return Ok(()),
     };
     if let Some(effect) = maybe_effect {
-      self.effect(event_loop, app, effect);
+      self.effect(app, effect);
     }
     self.window.request_redraw();
     Ok(())
@@ -372,9 +371,9 @@ impl LiveWindow {
     }
   }
 
-  fn effect(&self, event_loop: &ActiveEventLoop, app: &mut App, effect: Effect) {
+  fn effect(&self, app: &mut App, effect: Effect) {
     match effect {
-      Effect::Close => event_loop.exit(),
+      Effect::Close => app.request_close(),
       Effect::Minimize => self.window.set_minimized(true),
       Effect::Maximize => self.window.set_maximized(!self.window.is_maximized()),
       Effect::OpenUrl(url) => {
@@ -408,6 +407,30 @@ impl LiveWindow {
           rfd::FileDialog::new().set_parent(self.window.as_ref()).set_file_name(filename).save_file()
         {
           app.save_tool_output(tool, &key, path);
+        }
+      },
+      Effect::LocalDialog(action) => {
+        let dialog = rfd::FileDialog::new().set_parent(self.window.as_ref());
+        match action {
+          LocalDialog::Pick(mode) => {
+            let dialog = dialog.add_filter("Videos", &["mp4", "mov", "mkv", "webm", "avi", "m4v"]);
+            let files = if mode == LocalMode::Editor {
+              dialog.pick_files().unwrap_or_default()
+            } else {
+              dialog.pick_file().into_iter().collect()
+            };
+            app.open_local_media(mode, files);
+          },
+          LocalDialog::Save(mode) => {
+            let dialog = if mode == LocalMode::Frames {
+              dialog.add_filter("PNG image", &["png"]).set_file_name("frame.png")
+            } else {
+              dialog.add_filter("MP4 video", &["mp4"]).set_file_name("timeline.mp4")
+            };
+            if let Some(path) = dialog.save_file() {
+              app.save_local_media(mode, path);
+            }
+          },
         }
       },
     }

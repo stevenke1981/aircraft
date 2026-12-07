@@ -13,6 +13,7 @@ use anyhow::Result;
 
 use crate::editor::PromptEditor;
 use crate::editor::secret::SecretEditor;
+use crate::local_media::LocalAction;
 use crate::shell::{Action, Page};
 use crate::theme as t;
 use crate::ui::Node;
@@ -33,6 +34,7 @@ pub(crate) struct Controls {
 pub(crate) struct Control {
   pub id: NodeId,
   pub action: Action,
+  pub rect: Rect<Logical>,
 }
 
 pub(crate) struct Draw<'a> {
@@ -98,7 +100,7 @@ impl Controls {
       };
       if let Some((action, cursor)) = maybe_button {
         self.hit.push_region(HitRegionSpec::rect(layout.id, rect).cursor(cursor));
-        self.buttons.push(Control { id: layout.id, action: action.clone() });
+        self.buttons.push(Control { id: layout.id, action: action.clone(), rect });
       }
     }
     for (child, child_layout) in node.children().iter().zip(&layout.children) {
@@ -324,6 +326,12 @@ pub(crate) fn accessibility(
     {
       access.set_label(value);
     }
+    if access.role() == Role::Label
+      && access.value().is_none()
+      && let Some(label) = access.label().map(str::to_owned)
+    {
+      access.set_value(label);
+    }
     let maybe_action = controls.buttons.iter().find(|item| to_access_id(item.id) == *id).map(|item| &item.action);
     match maybe_action {
       Some(Action::EditPrompt) => {
@@ -339,6 +347,18 @@ pub(crate) fn accessibility(
       Some(Action::OpenMedia(_, _)) => {
         access.set_role(Role::Button);
         access.add_action(AccessAction::Click);
+        access.add_action(AccessAction::Focus);
+      },
+      Some(Action::Local(LocalAction::Scrub { millis, duration })) => {
+        access.set_role(Role::Slider);
+        access.set_numeric_value(*millis as f64 / 1000.0);
+        access.set_min_numeric_value(0.0);
+        access.set_max_numeric_value(*duration as f64 / 1000.0);
+        access.set_numeric_value_step(0.1);
+        access.remove_action(AccessAction::Click);
+        access.add_action(AccessAction::SetValue);
+        access.add_action(AccessAction::Increment);
+        access.add_action(AccessAction::Decrement);
         access.add_action(AccessAction::Focus);
       },
       Some(Action::Resource(_) | Action::OpenWebTool(_)) => access.set_role(Role::Link),

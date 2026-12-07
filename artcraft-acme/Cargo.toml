@@ -28,12 +28,14 @@ artcraft_core = { path = "../crates/desktop/artcraft_core" }
 chrono.workspace = true
 cosmic-text = "0.14"
 env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 log = "0.4"
 open = "5"
 png = "0.18"
 pollster = "0.4"
 rfd = { version = "0.16", default-features = false, features = ["gtk3"] }
 serde_json.workspace = true
+tempfile.workspace = true
 unicode-segmentation = "1"
 url.workspace = true
 winit = "0.30"

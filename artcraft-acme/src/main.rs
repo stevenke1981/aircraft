@@ -5,6 +5,7 @@ mod catalog;
 mod diagnostics;
 mod editor;
 mod gallery;
+mod local_media;
 mod mock;
 mod overlay;
 mod prompt_box;

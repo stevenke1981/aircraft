@@ -4,7 +4,7 @@ use std::time::Instant;
 use accesskit::{Action as AccessAction, ActionData, ActionRequest, TreeUpdate};
 use acme_accessibility::{from_access_id, to_access_id};
 use acme_core::{
-  ClickDetector, CursorHint, FocusManager, Logical, NodeId, Painter, Point, PointerOutcome, RetainedTree, Scene,
+  ClickDetector, CursorHint, FocusManager, Logical, NodeId, Painter, Point, PointerOutcome, Rect, RetainedTree, Scene,
 };
 use acme_layout::{LayoutEngine, LayoutNode, LayoutSnapshot, WidgetLayoutContext};
 use acme_text::FontSystem;
@@ -18,6 +18,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::editor::PromptEditor;
 use crate::editor::secret::SecretEditor;
+use crate::local_media::{Dialog as LocalDialog, LocalAction, LocalMedia, Mode as LocalMode};
 use crate::overlay::{self, Overlay};
 use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
@@ -35,9 +36,11 @@ mod tests;
 
 pub(crate) struct App {
   workspace: Workspace,
+  local_media: LocalMedia,
   page: Page,
   sidebar: bool,
   maximized: bool,
+  closing: bool,
   maybe_picker: Option<PickerMenu>,
   maybe_overlay: Option<Overlay>,
   maybe_return_focus: Option<Action>,
@@ -59,6 +62,7 @@ pub(crate) struct App {
   clicks: ClickDetector,
   started: Instant,
   maybe_selecting: Option<Input>,
+  maybe_scrubbing: Option<(Rect<Logical>, u64)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -77,6 +81,7 @@ pub(crate) enum Effect {
   SaveMedia { gallery: GalleryId, token: String, filename: String },
   PickToolInput { tool: Tool, reference: bool, limit: usize },
   SaveToolOutput { tool: Tool, key: String, filename: String },
+  LocalDialog(LocalDialog),
 }
 
 pub(crate) struct Frame {
@@ -106,9 +111,11 @@ impl App {
     username.reset(&mut text, "");
     Ok(Self {
       workspace,
+      local_media: LocalMedia::new(),
       page,
       sidebar: true,
       maximized: false,
+      closing: false,
       maybe_picker: None,
       maybe_overlay: None,
       maybe_return_focus: None,
@@ -130,6 +137,7 @@ impl App {
       clicks: ClickDetector::new(),
       started: Instant::now(),
       maybe_selecting: None,
+      maybe_scrubbing: None,
     })
   }
 
@@ -143,6 +151,7 @@ impl App {
       maybe_toast: self.maybe_toast.as_ref(),
       maybe_overlay: self.maybe_overlay.as_ref(),
       username: &self.username.text(),
+      local_media: &self.local_media,
     }
     .view(&mut self.workspace, width, height);
     let roots = std::slice::from_ref(&node);
@@ -257,6 +266,9 @@ impl App {
 
   pub fn advance(&mut self, now: Instant) {
     self.workspace.frame(self.page, now);
+    self
+      .local_media
+      .frame(self.page.local_mode().filter(|_| !self.closing && self.maybe_overlay.is_none()), now);
     if let Some(notice) = self.workspace.maybe_notice.take() {
       self.maybe_toast = Some(notice);
     }
@@ -270,7 +282,27 @@ impl App {
   }
 
   pub fn deadline(&self, now: Instant) -> Option<Instant> {
-    self.workspace.deadline(now)
+    self.workspace.deadline(now).into_iter().chain(self.local_media.deadline(now)).min()
+  }
+
+  pub fn request_close(&mut self) {
+    self.closing = true;
+    self.maybe_scrubbing = None;
+    if self.local_media.still_working() {
+      self.maybe_toast = Some(Toast { text: "Finishing local video work before closing…".into(), error: false });
+    }
+  }
+
+  pub fn can_close(&self) -> bool {
+    self.closing && !self.local_media.still_working()
+  }
+
+  pub fn open_local_media(&mut self, mode: LocalMode, files: Vec<PathBuf>) {
+    self.local_media.open(mode, files);
+  }
+
+  pub fn save_local_media(&mut self, mode: LocalMode, path: PathBuf) {
+    self.local_media.save(mode, path);
   }
 
   pub fn save_media(&mut self, gallery: GalleryId, token: &str, path: PathBuf) {
@@ -294,6 +326,9 @@ impl App {
   }
 
   pub fn pointer_move(&mut self, point: Point<Logical>) -> bool {
+    if self.scrub_at(point) {
+      return true;
+    }
     if let Some(input) = self.maybe_selecting {
       self.move_text_pointer(input, point, true);
       return true;
@@ -315,6 +350,14 @@ impl App {
     if pressed {
       let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
       if let Some(id) = maybe_hit {
+        if let Some(control) = self.controls.buttons.iter().find(|control| control.id == id)
+          && let Action::Local(LocalAction::Scrub { duration, .. }) = control.action
+        {
+          self.focus.request_focus(id);
+          self.maybe_scrubbing = Some((control.rect, duration));
+          self.scrub_at(point);
+          return None;
+        }
         if self.focus.request_focus(id)
           && let Some(input) = self.editing_input()
         {
@@ -327,6 +370,11 @@ impl App {
         self.maybe_picker = None;
         self.focus.clear_focus();
       }
+    }
+    if self.maybe_scrubbing.is_some() {
+      self.scrub_at(point);
+      self.maybe_scrubbing = None;
+      return None;
     }
     if self.maybe_selecting.take().is_some() {
       return None;
@@ -343,6 +391,7 @@ impl App {
 
   pub fn window_blur(&mut self) {
     self.maybe_selecting = None;
+    self.maybe_scrubbing = None;
     self.clicks.cancel();
     self.editor.preedit.clear();
     self.username.preedit.clear();
@@ -449,6 +498,27 @@ impl App {
       },
       _ => {},
     }
+    if self.maybe_overlay.is_none()
+      && let Some(mode) = self.page.local_mode()
+    {
+      let action = match key {
+        Key::Character(letter) if shortcut && mode == LocalMode::Editor && letter.eq_ignore_ascii_case("z") => {
+          Some(if modifiers.shift_key() { LocalAction::Redo } else { LocalAction::Undo })
+        },
+        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+          if matches!(
+            self.focus.focused().and_then(|id| self.controls.action(id)),
+            Some(Action::Local(LocalAction::Scrub { .. }))
+          ) =>
+        {
+          Some(LocalAction::Step(if key == Key::Named(NamedKey::ArrowLeft) { -100 } else { 100 }))
+        },
+        _ => None,
+      };
+      if let Some(action) = action {
+        return self.dispatch(Action::Local(action));
+      }
+    }
     if let Some(input) = self.editing_input() {
       if input == Input::Password {
         self.password_key(key, text, modifiers.shift_key(), shortcut);
@@ -484,6 +554,20 @@ impl App {
     let id = from_access_id(request.target);
     let action = self.controls.action(id)?.clone();
     match (request.action, action) {
+      (AccessAction::SetValue, Action::Local(LocalAction::Scrub { .. })) => {
+        if let Some(ActionData::NumericValue(seconds)) = request.data
+          && seconds.is_finite()
+        {
+          return self.dispatch(Action::Local(LocalAction::Seek((seconds.max(0.0) * 1000.0).round() as u64)));
+        }
+      },
+      (AccessAction::Increment | AccessAction::Decrement, Action::Local(LocalAction::Scrub { .. })) => {
+        return self.dispatch(Action::Local(LocalAction::Step(if request.action == AccessAction::Increment {
+          100
+        } else {
+          -100
+        })));
+      },
       (AccessAction::Focus, _) => {
         self.focus.request_focus(id);
       },
@@ -606,11 +690,29 @@ impl App {
     }
   }
 
+  fn scrub_at(&mut self, point: Point<Logical>) -> bool {
+    let (Some((rect, duration)), Some(mode)) = (self.maybe_scrubbing, self.page.local_mode()) else {
+      return false;
+    };
+    let left = rect.origin.x.get() + t::XS;
+    let width = (rect.size.width.get() - t::XS * 2.0).max(1.0);
+    let fraction = ((point.x.get() - left) / width).clamp(0.0, 1.0);
+    self.local_media.activate(
+      mode,
+      LocalAction::Seek((f64::from(fraction) * duration as f64).round() as u64),
+      Instant::now(),
+    );
+    true
+  }
+
   fn activate(&mut self, id: NodeId) -> Option<Effect> {
     self.dispatch(self.controls.action(id)?.clone())
   }
 
   fn dispatch(&mut self, action: Action) -> Option<Effect> {
+    if self.closing {
+      return None;
+    }
     if !matches!(action, Action::TogglePicker(_) | Action::Choose(_, _) | Action::PickerOffset(_)) {
       self.maybe_picker = None;
     }
@@ -721,6 +823,11 @@ impl App {
       },
       Action::ToolSetting(tool, setting) => self.workspace.tool_setting(tool, setting),
       Action::ToolSubmit(tool) => self.workspace.tool_submit(tool, Instant::now()),
+      Action::Local(action) => {
+        if let Some(mode) = self.page.local_mode() {
+          return self.local_media.activate(mode, action, Instant::now()).map(Effect::LocalDialog);
+        }
+      },
       Action::ToolOpen(tool, key) => {
         if let Some(file) = self.workspace.tool_output(tool, &key) {
           return Some(Effect::OpenUrl(file.media_links.cdn_url.clone()));
