@@ -75,3 +75,11 @@ cargo run -p artcraft_acme
 - `PASS` 獨立視覺 91/100，六項均至少 4/5。最小視窗的尺寸與模型標示較小，Draw 以麵包屑和頁名標示位置。AccessKit 可操作畫布，未提供像素座標播報。Windows 174 筆暖畫面的繪製呼叫中位數為 8.57 ms，混合操作 p95 為 79.39 ms，場景處理中位數為 3.01 ms。未量測 GPU 完成時間或滿尺寸六層負載。[原生記錄](target/phase3-qa/3c-windows.log)
 - `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 32、core 50、native 28 項測試通過，native 原有 1 項忽略。測試涵蓋遮罩的尺寸與極性、請求欄位、工作結果進入 Library，以及出界再返回不會留下多餘筆畫。[建置](target/phase3-qa/3c-build.log)、[測試](target/phase3-qa/3c-tests.log)、[Clippy](target/phase3-qa/3c-clippy.log)
 - `NOT_RUN` 付費生成與螢幕閱讀器實際朗讀。雲端契約以離線測試驗證，mock 會停用送件並顯示原因。
+
+## Phase 3d · 3D Stage 移植計畫
+
+- [3D_STAGE_PLAN.md](docs/3D_STAGE_PLAN.md) 盤點共用 Three.js 引擎的場景圖、gizmo、角色姿勢、相機、kitbash 素材與 PNG 擷取。文件提出 Rust 場景資料、wgpu 視窗、資產快取、姿勢和離線輸出的邊界，以及可逐步驗收的里程碑。README 加入文件入口。
+- `PASS` 原生視窗確認側欄保留 **SOON**，**Open in web app** 在 AccessKit 中是可操作的連結。目標路由為 `https://app.getartcraft.com/pagescene`。本步提交為文件變更。[Windows](target/phase3-qa/3d-stage-windows.png)、[1440×900](target/phase3-qa/3d-stage-1440.png)
+- `PASS` 獨立審查核對現行引擎分工及各里程碑，並確認 Stage 的網頁連結位於占位頁內。
+- `PASS` 三套件建置、測試及 `clippy --all-targets --no-deps`。Acme 32、core 50、native 28 項通過，native 原有 1 項忽略。計畫及 README 的 25 個相對連結均可解析。效能數字是後續移植的驗收目標。[建置](target/phase3-qa/3d-build.log)、[測試](target/phase3-qa/3d-tests.log)、[Clippy](target/phase3-qa/3d-clippy.log)
+- Phase 3 四步均保留在本機 `feat/acmeui-native`，QA 成果位於忽略的 `target/phase3-qa/`。
