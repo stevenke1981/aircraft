@@ -1,0 +1,25 @@
+ArtCraft
+Copyright (c) 2026 ArtCraft Team and the ArtCraft contributors.
+Licensed under MIT or Apache-2.0, at your option. See ../LICENSE-MIT and ../LICENSE-APACHE.
+
+ArtCraft app mark
+../crates/desktop/artcraft/icons/32x32.png, tracked at ArtCraft commit 17ae36b.
+Unmodified PNG from this project, shown inside the ArtCraft title bar. The mark
+and ArtCraft name are trademarks of the ArtCraft Team. See ../NOTICE.
+
+Fonts embedded directly from ../artcraft-native/assets/fonts (tracked at 17ae36b).
+Each file is unmodified. The adjacent OFL-*.txt files contain the license notices.
+
+* Archivo 2.001, The Archivo Project Authors, OFL-1.1.
+  https://github.com/Omnibus-Type/Archivo
+* Inter 4.001, git-66647c0bb, The Inter Project Authors, OFL-1.1.
+  https://github.com/rsms/inter
+* Geist Mono 1.701, The Geist Project Authors, OFL-1.1.
+  https://github.com/vercel/geist-font
+
+The remaining control icons are original geometric drawings in src/ui/icons.rs.
+The model catalog in src/mock.rs is original mock data.
+
+AcmeUI-Native at 9f5254a9ebd712495d7a86199193f246e2c0a1fb is used as an unmodified
+git dependency under MIT or Apache-2.0.
+https://github.com/stevenke1981/AcmeUI-Native/tree/9f5254a9ebd712495d7a86199193f246e2c0a1fb
