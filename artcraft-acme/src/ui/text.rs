@@ -10,11 +10,13 @@ use acme_theme::ThemeColor;
 use acme_ui::{Label, LabelWrap, WidgetNode};
 use anyhow::{Result, ensure};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme as t;
 use crate::ui::Node;
 
 const MAX_BITMAP_EDGE: u32 = 8192;
+const MAX_LABEL_MEASUREMENTS: usize = 1024;
 
 pub(crate) struct TextSystem {
   pub fonts: FontSystem,
@@ -30,6 +32,7 @@ pub(crate) struct TextStyle {
   pub weight: FontWeight,
   pub ink: ThemeColor,
   pub wrap: bool,
+  pub truncate: bool,
   pub align: TextAlign,
 }
 
@@ -70,7 +73,10 @@ impl TextSystem {
       WidgetNode::Label(label) if label.wrap == LabelWrap::None => {
         let style = TextStyle::label(label);
         let line_height = style.size * t::LINE_HEIGHT;
-        if layout.style.width == Length::Auto {
+        if layout.style.width == Length::Auto && !style.truncate {
+          if self.measurements.len() >= MAX_LABEL_MEASUREMENTS {
+            self.measurements.clear();
+          }
           let attrs = style.attrs();
           let key = (label.text.clone(), style.size.to_bits(), attrs.weight.0);
           let width = self.measurements.entry(key).or_insert_with(|| {
@@ -168,6 +174,23 @@ impl TextSystem {
     buffer.set_size(&mut self.fonts, Some(size.0 * scale), Some(size.1 * scale));
     buffer.set_wrap(&mut self.fonts, if style.wrap { Wrap::WordOrGlyph } else { Wrap::None });
     buffer.set_text(&mut self.fonts, display, &style.attrs(), Shaping::Advanced);
+    if style.truncate && !style.wrap && line_width(&buffer) > size.0 * scale {
+      let boundaries = display.grapheme_indices(true).map(|(i, _)| i).collect::<Vec<_>>();
+      let mut left = 0;
+      let mut right = boundaries.len();
+      while left < right {
+        let mid = left + (right - left) / 2;
+        let prefix = format!("{}…", &display[..boundaries[mid]]);
+        buffer.set_text(&mut self.fonts, &prefix, &style.attrs(), Shaping::Advanced);
+        if line_width(&buffer) <= size.0 * scale {
+          left = mid + 1;
+        } else {
+          right = mid;
+        }
+      }
+      let end = boundaries.get(left.saturating_sub(1)).copied().unwrap_or_default();
+      buffer.set_text(&mut self.fonts, &format!("{}…", &display[..end]), &style.attrs(), Shaping::Advanced);
+    }
     let (width, height) = buffer
       .layout_runs()
       .fold((0.0_f32, 0.0_f32), |(w, h), run| (w.max(run.line_w), h.max(run.line_top + run.line_height)));
@@ -186,12 +209,20 @@ impl TextStyle {
       ink: label.color.unwrap_or(t::INK),
       weight: label.style.font_weight.unwrap_or_default(),
       wrap: label.wrap != LabelWrap::None,
+      truncate: label.style.truncate.unwrap_or_default(),
       align: label.style.text_align.unwrap_or(TextAlign::Left),
     }
   }
 
   pub fn body(ink: ThemeColor) -> Self {
-    Self { size: t::BODY_SIZE, weight: FontWeight::Normal, ink, wrap: false, align: TextAlign::Left }
+    Self {
+      size: t::BODY_SIZE,
+      weight: FontWeight::Normal,
+      ink,
+      wrap: false,
+      truncate: false,
+      align: TextAlign::Left,
+    }
   }
 
   fn attrs(self) -> Attrs<'static> {
@@ -210,6 +241,10 @@ impl TextStyle {
     };
     Attrs::new().family(Family::Name(family)).weight(weight)
   }
+}
+
+fn line_width(buffer: &Buffer) -> f32 {
+  buffer.layout_runs().map(|run| run.line_w).fold(0.0, f32::max)
 }
 
 impl Bitmap {

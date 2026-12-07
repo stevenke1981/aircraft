@@ -18,7 +18,7 @@ Each file is unmodified. The adjacent OFL-*.txt files contain the license notice
   https://github.com/vercel/geist-font
 
 The remaining control icons are original geometric drawings in src/ui/icons.rs.
-The model catalog in src/mock.rs is original mock data.
+The model catalog and landscape previews in src/mock.rs are original mock data and artwork.
 
 AcmeUI-Native at 9f5254a9ebd712495d7a86199193f246e2c0a1fb is used as an unmodified
 git dependency under MIT or Apache-2.0.

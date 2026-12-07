@@ -12,6 +12,7 @@ use acme_ui::{Button, ButtonState, WidgetNode};
 use anyhow::Result;
 
 use crate::editor::PromptEditor;
+use crate::editor::secret::SecretEditor;
 use crate::shell::{Action, Page};
 use crate::theme as t;
 use crate::ui::Node;
@@ -26,6 +27,7 @@ pub(crate) struct Controls {
   pub maybe_drag: Option<Rect<Logical>>,
   maybe_options: Option<NodeId>,
   maybe_heading: Option<NodeId>,
+  maybe_dialog: Option<NodeId>,
 }
 
 pub(crate) struct Control {
@@ -38,11 +40,19 @@ pub(crate) struct Draw<'a> {
   pub snapshot: &'a LayoutSnapshot,
   pub text: &'a mut TextSystem,
   pub editor: &'a mut PromptEditor,
+  pub username: &'a mut PromptEditor,
+  pub password: &'a mut SecretEditor,
   pub icons: &'a Icons,
   pub scale: f32,
   pub maybe_hover: Option<NodeId>,
   pub maybe_pressed: Option<NodeId>,
   pub maybe_focus: Option<NodeId>,
+}
+
+pub(crate) struct AccessView {
+  pub page: Page,
+  pub maybe_picker: Option<Picker>,
+  pub maybe_dialog: Option<&'static str>,
 }
 
 impl Controls {
@@ -56,10 +66,15 @@ impl Controls {
     self.buttons.iter().find(|item| item.id == id).map(|item| &item.action)
   }
 
+  pub fn id(&self, action: &Action) -> Option<NodeId> {
+    self.buttons.iter().find(|item| &item.action == action).map(|item| item.id)
+  }
+
   fn add(&mut self, node: &Node, layout: &LayoutNode, snapshot: &LayoutSnapshot) {
     if let Some(rect) = node_logical_rect(snapshot, layout.id) {
       let maybe_button = match node {
         WidgetNode::Button(button) => button.activate().map(|action| (action, CursorHint::Pointer)),
+        WidgetNode::Canvas(canvas) => canvas.activate().map(|action| (action, CursorHint::Pointer)),
         WidgetNode::TextInput(input) if !input.disabled => {
           input.message.as_ref().map(|action| (action, CursorHint::Text))
         },
@@ -69,6 +84,10 @@ impl Controls {
         },
         WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "picker-options") => {
           self.maybe_options = Some(layout.id);
+          None
+        },
+        WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "dialog") => {
+          self.maybe_dialog = Some(layout.id);
           None
         },
         WidgetNode::Label(label) if label.font_size == Some(t::DISPLAY_SIZE) => {
@@ -104,6 +123,20 @@ impl Draw<'_> {
           self.text.paint(painter, key, rect, &label.text, style, self.scale)?;
         },
         WidgetNode::Button(button) => self.button(painter, rect, layout.id, button)?,
+        WidgetNode::Canvas(canvas) => {
+          canvas.paint_into(painter, rect, self.theme);
+          let focused = self.maybe_focus == Some(layout.id);
+          let hovered = self.maybe_hover == Some(layout.id);
+          if canvas.activate().is_some() && (focused || hovered) {
+            painter.rounded_rect_bordered(
+              rect,
+              t::CONTROL_RADIUS,
+              theme_color(t::CLEAR),
+              t::FOCUS_W,
+              theme_color(if focused { t::ACCENT_INK } else { t::WHITE }),
+            );
+          }
+        },
         WidgetNode::TextInput(input) => {
           let focused = self.maybe_focus == Some(layout.id);
           painter.rounded_rect_bordered(
@@ -114,18 +147,27 @@ impl Draw<'_> {
             theme_color(if focused { t::ACCENT_INK } else { t::CONTROL_EDGE }),
           );
           let field = inset(rect, t::MD, t::SM);
-          self.editor.paint(painter, self.text, field, focused, self.scale)?;
-          if input.value.is_empty()
-            && self.editor.preedit.is_empty()
-            && let Some(placeholder) = &input.placeholder
-          {
-            let text_rect = Rect::new(
-              field.origin.x.get() + t::XS,
-              field.origin.y.get(),
-              field.size.width.get() - t::XS,
-              t::BODY_SIZE * t::LINE_HEIGHT,
-            );
-            self.text.paint(painter, key, text_rect, placeholder, TextStyle::body(t::MUTED), self.scale)?;
+          if input.message == Some(Action::EditPassword) {
+            self.password.paint(painter, field, focused);
+          } else {
+            let editor = if input.message == Some(Action::EditUsername) {
+              &mut self.username
+            } else {
+              &mut self.editor
+            };
+            editor.paint(painter, self.text, field, focused, self.scale)?;
+            if input.value.is_empty()
+              && editor.preedit.is_empty()
+              && let Some(placeholder) = &input.placeholder
+            {
+              let text_rect = Rect::new(
+                field.origin.x.get() + t::XS,
+                field.origin.y.get(),
+                field.size.width.get() - t::XS,
+                t::BODY_SIZE * t::LINE_HEIGHT,
+              );
+              self.text.paint(painter, key, text_rect, placeholder, TextStyle::body(t::MUTED), self.scale)?;
+            }
           }
         },
         _ => {},
@@ -207,6 +249,7 @@ impl Draw<'_> {
         button.style.text_align.unwrap_or(TextAlign::Center)
       },
       weight: button.style.font_weight.unwrap_or_default(),
+      truncate: true,
       ..TextStyle::body(ink)
     };
     self.text.paint(painter, id.get() * 4, label_rect, &button.label, style, self.scale)?;
@@ -245,8 +288,7 @@ pub(crate) fn accessibility(
   binding: &RetainedBinding<'_>,
   controls: &Controls,
   maybe_focus: Option<NodeId>,
-  page: Page,
-  maybe_picker: Option<Picker>,
+  view: AccessView,
 ) -> TreeUpdate {
   let mut update = build_tree_update_with_binding(node, snapshot, binding, maybe_focus, None);
   let maybe_root = update.tree.as_ref().map(|tree| tree.root);
@@ -256,10 +298,17 @@ pub(crate) fn accessibility(
       access.set_label("ArtCraft");
     }
     if Some(*id) == controls.maybe_options.map(to_access_id)
-      && let (Page::Create(media), Some(picker)) = (page, maybe_picker)
+      && let (Page::Create(media), Some(picker)) = (view.page, view.maybe_picker)
     {
       access.set_role(Role::ListBox);
       access.set_label(picker.label(media));
+    }
+    if Some(*id) == controls.maybe_dialog.map(to_access_id)
+      && let Some(name) = view.maybe_dialog
+    {
+      access.set_role(Role::Dialog);
+      access.set_label(name);
+      access.set_modal();
     }
     if Some(*id) == controls.maybe_heading.map(to_access_id) {
       access.set_role(Role::Heading);
@@ -277,16 +326,27 @@ pub(crate) fn accessibility(
         access.set_role(Role::MultilineTextInput);
         access.add_action(AccessAction::SetValue);
       },
+      Some(Action::EditUsername) => access.add_action(AccessAction::SetValue),
+      Some(Action::EditPassword) => {
+        access.set_role(Role::PasswordInput);
+        access.clear_value();
+        access.remove_action(AccessAction::SetValue);
+      },
+      Some(Action::OpenMedia(_, _)) => {
+        access.set_role(Role::Button);
+        access.add_action(AccessAction::Click);
+        access.add_action(AccessAction::Focus);
+      },
       Some(Action::Resource(_) | Action::OpenWebTool(_)) => access.set_role(Role::Link),
       Some(Action::TogglePicker(picker)) => {
-        let expanded = maybe_picker == Some(*picker);
+        let expanded = view.maybe_picker == Some(*picker);
         access.set_role(Role::ComboBox);
         access.set_expanded(expanded);
         access.add_action(if expanded { AccessAction::Collapse } else { AccessAction::Expand });
         if expanded && let Some(options) = controls.maybe_options {
           access.set_controls(vec![to_access_id(options)]);
         }
-        if let Page::Create(media) = page {
+        if let Page::Create(media) = view.page {
           let label = access.label().unwrap_or(picker.label(media));
           access.set_label(format!("{label}, {}", picker.label(media)));
         }
@@ -295,7 +355,7 @@ pub(crate) fn accessibility(
       Some(Action::Navigate(target)) if access.role() == Role::Tab => {
         access.set_role(Role::Button);
         access.clear_selected();
-        access.set_toggled(if page == *target { Toggled::True } else { Toggled::False });
+        access.set_toggled(if view.page == *target { Toggled::True } else { Toggled::False });
         if target.is_placeholder() {
           access.set_description("Coming soon in the desktop app");
         }

@@ -2,12 +2,16 @@
 
 use acme_layout::Length;
 use acme_style::{Styled, TextAlign};
-use acme_ui::{ButtonVariant, LabelWrap, column, label_builder, row};
+use acme_ui::{ButtonVariant, LabelWrap, LivePoliteness, column, label_builder, row};
 
+use crate::gallery;
+use crate::overlay::Overlay;
 use crate::prompt_box;
+use crate::prompt_box::PickerMenu;
 use crate::theme as t;
 use crate::ui::{self, Node, Toast};
-use crate::view_model::{CreationViewModel, Media, Picker};
+use crate::view_model::{Media, Picker};
+use crate::workspace::{Account, GalleryId, Workspace};
 
 const CREATE: [Page; 5] = [
   Page::Create(Media::Image),
@@ -23,9 +27,10 @@ pub(crate) struct Shell<'a> {
   pub page: Page,
   pub sidebar: bool,
   pub maximized: bool,
-  pub maybe_picker: Option<Picker>,
+  pub maybe_picker: Option<PickerMenu>,
   pub maybe_toast: Option<&'a Toast>,
-  pub model: &'a dyn CreationViewModel,
+  pub maybe_overlay: Option<&'a Overlay>,
+  pub username: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,9 +58,29 @@ pub(crate) enum Action {
   Resource(Resource),
   OpenWebTool(Page),
   EditPrompt,
+  EditUsername,
+  EditPassword,
+  SignInBrowser,
+  SubmitPassword,
+  OpenApproval,
+  CopyApproval,
+  CloseOverlay,
   TogglePicker(Picker),
   Choose(Picker, String),
+  PickerOffset(usize),
   Generate,
+  RetryModels(Media),
+  RetryPrice(Media),
+  GalleryOffset(GalleryId, usize),
+  MoreMedia(GalleryId, usize),
+  DismissJob(GalleryId, String),
+  OpenMedia(GalleryId, String),
+  StepMedia(bool),
+  CopyPrompt,
+  Download,
+  ConfirmDelete,
+  CancelDelete,
+  DeleteMedia,
   DismissToast,
 }
 
@@ -67,12 +92,19 @@ pub(crate) enum Resource {
 }
 
 impl Shell<'_> {
-  pub fn view(&self, width: f32, height: f32) -> Node {
+  pub fn view(&self, workspace: &mut Workspace, width: f32, height: f32) -> Node {
+    let title_bar = self.title_bar(workspace);
+    let root = column().key("artcraft").size(width, height).bg(t::CHROME).child(title_bar);
+    if let Some(overlay) = self.maybe_overlay {
+      return root
+        .child(overlay.view(workspace, width, height - t::TITLEBAR_HEIGHT, self.username, self.maybe_toast))
+        .build();
+    }
     let sidebar_width = if self.sidebar { t::SIDEBAR_WIDTH } else { t::SM };
     let content_width = width - sidebar_width - t::SM;
     let mut main = row().key("main").flex_1().mr(t::SM).mb(t::SM);
     if self.sidebar {
-      main = main.child(self.sidebar_view());
+      main = main.child(self.sidebar_view(workspace));
     } else {
       main = main.child(column().key("sidebar-gap").w(Length::px(t::SM)));
     }
@@ -83,63 +115,79 @@ impl Shell<'_> {
       .bg(t::BG)
       .rounded(t::PANEL_RADIUS)
       .border(t::LINE_W, t::LINE)
-      .child(header(self.page));
+      .child(header(self.page, workspace.is_mock()));
     if let Some(toast) = self.maybe_toast {
       panel = panel.child(row().key("notifications").justify_end().px(t::XL).pt(t::SM).child(ui::toast(toast)));
     }
+    let toast_height = if self.maybe_toast.is_some() { t::TOAST_HEIGHT } else { 0.0 };
+    let body_height = height - t::TITLEBAR_HEIGHT - t::HEADER_HEIGHT - toast_height - t::SM - t::LINE_W * 2.0;
     let body = match self.page {
-      Page::Create(media) => prompt_box::view(media, self.model, self.maybe_picker, content_width, height),
+      Page::Create(media) => prompt_box::view(media, workspace, self.maybe_picker, content_width, body_height),
       Page::Home => home(content_width),
-      Page::Library => placeholder(
-        "Library",
-        "Library and generation history are unavailable in this offline preview.",
-        None,
-        content_width,
-      ),
-      page => placeholder(
-        page.label(),
-        "This tool is outside the offline preview. Open it in the ArtCraft web app.",
-        Some(page),
-        content_width,
-      ),
+      Page::Library => gallery::view(workspace, GalleryId::Library, content_width, body_height),
+      page => placeholder(page.label(), "This tool is available in the ArtCraft web app.", Some(page), content_width),
     };
-    column()
-      .key("artcraft")
-      .size(width, height)
-      .bg(t::CHROME)
-      .child(self.title_bar())
-      .child(main.child(panel.child(body)))
-      .build()
+    root.child(main.child(panel.child(body))).build()
   }
 
-  fn title_bar(&self) -> Node {
+  fn title_bar(&self, workspace: &Workspace) -> Node {
     let caption = |key, title, icon| {
       ui::icon_control(key, title, icon)
         .w(Length::px(t::CAPTION_W))
         .h(Length::px(t::TITLEBAR_HEIGHT))
         .rounded_none()
     };
-    row()
-      .key("titlebar")
-      .h(Length::px(t::TITLEBAR_HEIGHT))
-      .items_center()
-      .pl(t::SM)
-      .child(ui::icon_control("home", "Home", "artcraft").on_click(Action::Navigate(Page::Home)))
-      .child(
-        ui::icon_control("sidebar", "Toggle sidebar", "sidebar")
-          .with_accessibility_toggled(self.sidebar)
-          .on_click(Action::ToggleSidebar),
-      )
-      .child(row().key("window-drag").flex_1().h(Length::px(t::TITLEBAR_HEIGHT)))
-      .child(
-        ui::control("account", "Sign in")
-          .w(Length::px(t::PICKER_WIDTH))
+    let mut bar = row().key("titlebar").h(Length::px(t::TITLEBAR_HEIGHT)).items_center().pl(t::SM);
+    if self.maybe_overlay.is_none() {
+      bar = bar
+        .child(ui::icon_control("home", "Home", "artcraft").on_click(Action::Navigate(Page::Home)))
+        .child(
+          ui::icon_control("sidebar", "Toggle sidebar", "sidebar")
+            .with_accessibility_toggled(self.sidebar)
+            .on_click(Action::ToggleSidebar),
+        );
+    }
+    bar = bar.child(row().key("window-drag").flex_1().h(Length::px(t::TITLEBAR_HEIGHT)));
+    if self.maybe_overlay.is_none() {
+      let (name, width, checking) = match &workspace.account {
+        Account::Checking => ("Checking session…", t::ACCOUNT_WIDTH, true),
+        Account::SignedOut => ("Sign in", t::GALLERY_ACTION_W, false),
+        Account::SignedIn(user) => {
+          let credits = workspace
+            .maybe_credits
+            .map_or_else(|| "Credits unavailable".into(), |value| format!("{value} credits"));
+          bar = bar.child(
+            column().w(Length::px(t::CREDIT_WIDTH)).items_center().child(
+              label_builder(credits)
+                .font_size(t::BODY_SIZE)
+                .color(t::ACCENT_INK)
+                .truncate(true)
+                .live(LivePoliteness::Polite)
+                .build(),
+            ),
+          );
+          let name = if !user.display_name.is_empty() {
+            &user.display_name
+          } else if !user.username.is_empty() {
+            &user.username
+          } else {
+            "Account"
+          };
+          (name, t::ACCOUNT_WIDTH, false)
+        },
+      };
+      bar = bar.child(
+        ui::control("account", name)
+          .w(Length::px(width))
           .h(Length::px(t::ICON_BUTTON))
           .variant(ButtonVariant::Subtle)
           .border_width(0.0)
           .leading_icon("user")
+          .disabled(checking)
           .on_click(Action::SignIn),
-      )
+      );
+    }
+    bar
       .child(caption("minimize", "Minimize window", "minimize").on_click(Action::Minimize))
       .child(if self.maximized {
         caption("maximize", "Restore window", "restore").on_click(Action::Maximize)
@@ -150,7 +198,7 @@ impl Shell<'_> {
       .build()
   }
 
-  fn sidebar_view(&self) -> Node {
+  fn sidebar_view(&self, workspace: &Workspace) -> Node {
     let mut sidebar = column().key("sidebar").w(Length::px(t::SIDEBAR_WIDTH)).px(t::MD).pb(t::SM);
     sidebar = sidebar.child(self.nav(Page::Home));
     for (label, pages) in
@@ -170,17 +218,18 @@ impl Shell<'_> {
           .on_click(Action::Resource(resource)),
       );
     }
-    sidebar
-      .child(column().key("sidebar-space").flex_1())
-      .child(
+    sidebar = sidebar.child(column().key("sidebar-space").flex_1());
+    if matches!(workspace.account, Account::SignedOut) {
+      sidebar = sidebar.child(
         ui::control("sidebar-sign-in", "Sign in")
           .full_width(true)
           .h(Length::px(t::TITLEBAR_HEIGHT))
           .primary()
           .leading_icon("login")
           .on_click(Action::SignIn),
-      )
-      .build()
+      );
+    }
+    sidebar.build()
   }
 
   fn nav(&self, page: Page) -> Node {
@@ -301,8 +350,8 @@ impl Resource {
   }
 }
 
-fn header(page: Page) -> Node {
-  let mut header = row()
+fn header(page: Page, mock: bool) -> Node {
+  let header = row()
     .key("page-header")
     .h(Length::px(t::HEADER_HEIGHT))
     .items_center()
@@ -311,47 +360,11 @@ fn header(page: Page) -> Node {
     .child(ui::hud(page.section(), t::MUTED))
     .child(ui::hud("›", t::MUTED))
     .child(row().key("breadcrumb-page").bg(t::INK).px(t::SM).py(t::XS).child(ui::hud(page.label(), t::BG)));
-  if matches!(page, Page::Create(_) | Page::Library) {
-    header = header.child(row().key("header-space").flex_1());
-    let feed_button = |key, name, icon| {
-      ui::icon_control(key, name, icon)
-        .w(Length::px(t::HEADER_BUTTON))
-        .h(Length::px(t::HEADER_BUTTON))
-        .disabled(true)
-        .on_click(Action::DismissToast)
-    };
-    header = header.child(
-      row()
-        .key("feed-selection")
-        .bg(t::WASH)
-        .border(t::LINE_W, t::LINE)
-        .rounded(t::CONTROL_RADIUS)
-        .padding(t::XS)
-        .child(feed_button("select", "Select items (history unavailable)", "select")),
-    );
-    if matches!(page, Page::Create(Media::Video) | Page::Library) {
-      header = header.child(
-        row()
-          .key("feed-autoplay")
-          .bg(t::WASH)
-          .border(t::LINE_W, t::LINE)
-          .rounded(t::CONTROL_RADIUS)
-          .padding(t::XS)
-          .child(feed_button("play", "Play video previews (history unavailable)", "play"))
-          .child(feed_button("stills", "Still thumbnails (history unavailable)", "image")),
-      );
-    }
-    header = header.child(
-      row()
-        .key("feed-mode")
-        .bg(t::WASH)
-        .border(t::LINE_W, t::LINE)
-        .rounded(t::CONTROL_RADIUS)
-        .padding(t::XS)
-        .child(feed_button("grid", "Grid view (history unavailable)", "grid"))
-        .child(feed_button("list", "List view (history unavailable)", "list")),
-    );
-  }
+  let header = if mock {
+    header.child(row().flex_1()).child(ui::hud("Mock mode", t::ACCENT_INK))
+  } else {
+    header
+  };
   column()
     .key("header")
     .bg(t::PANEL)
@@ -409,7 +422,7 @@ fn home(width: f32) -> Node {
         .w(Length::px(intro_width))
         .gap(t::XXL)
         .child(ui::display("Capable tools for artists."))
-        .child(ui::body("Try the image, video and audio creation tools in this offline preview.", t::MUTED))
+        .child(ui::body("Create images, videos and audio. Revisit your work in the Library.", t::MUTED))
         .child(cards),
     )
     .build()
@@ -441,12 +454,4 @@ pub(crate) fn splash(width: f32) -> acme_ui::ContainerBuilder<Action> {
     .gap(t::SM)
     .border(t::LINE_W, t::LINE)
     .bg(t::WASH)
-}
-
-pub(crate) fn preview_message() -> Node {
-  label_builder("Offline preview · Generation is simulated")
-    .font_size(t::TEXT_SIZE)
-    .wrap(LabelWrap::Word)
-    .color(t::MUTED)
-    .build()
 }

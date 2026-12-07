@@ -10,26 +10,39 @@ use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessWindow
 use acme_core::{CursorHint, Logical, Point};
 use acme_render_wgpu::{Renderer, SurfaceAction};
 use anyhow::{Context, Result, bail};
+use artcraft_core::repaint::Repaint;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::app::{App, Effect};
-use crate::diagnostics;
+use crate::diagnostics::{self, Diagnostics};
 use crate::theme as t;
+use crate::workspace::Workspace;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 struct Host {
   app: App,
-  proxy: EventLoopProxy<AccessEvent>,
+  proxy: EventLoopProxy<HostEvent>,
   maybe_window: Option<LiveWindow>,
   maybe_screenshot: Option<PathBuf>,
+  screenshot_exit: bool,
   maybe_failure: Option<anyhow::Error>,
+  maybe_repaint_at: Option<Instant>,
+  maybe_update_at: Option<Instant>,
 }
+
+enum HostEvent {
+  Accessibility(AccessEvent),
+  Repaint,
+  RepaintAt(Instant),
+}
+
+struct ProxyRepaint(EventLoopProxy<HostEvent>);
 
 struct LiveWindow {
   access: Adapter,
@@ -41,15 +54,47 @@ struct LiveWindow {
   ime_allowed: bool,
 }
 
-pub(crate) fn run(app: App, maybe_screenshot: Option<PathBuf>) -> Result<()> {
-  let event_loop = EventLoop::<AccessEvent>::with_user_event().build().context("create ArtCraft event loop")?;
-  let mut host =
-    Host { app, proxy: event_loop.create_proxy(), maybe_window: None, maybe_screenshot, maybe_failure: None };
+pub(crate) fn run(diagnostics: Diagnostics) -> Result<()> {
+  let event_loop = EventLoop::<HostEvent>::with_user_event().build().context("create ArtCraft event loop")?;
+  let proxy = event_loop.create_proxy();
+  let workspace = if diagnostics.mock {
+    Workspace::mock()
+  } else {
+    Workspace::online(Arc::new(ProxyRepaint(proxy.clone())))
+  };
+  let mut host = Host {
+    app: App::new(workspace, diagnostics.page)?,
+    proxy,
+    maybe_window: None,
+    maybe_screenshot: diagnostics.maybe_screenshot,
+    screenshot_exit: diagnostics.screenshot_exit,
+    maybe_failure: None,
+    maybe_repaint_at: None,
+    maybe_update_at: None,
+  };
   event_loop.run_app(&mut host).context("run ArtCraft event loop")?;
   host.maybe_failure.map_or(Ok(()), Err)
 }
 
-impl ApplicationHandler<AccessEvent> for Host {
+impl From<AccessEvent> for HostEvent {
+  fn from(event: AccessEvent) -> Self {
+    Self::Accessibility(event)
+  }
+}
+
+impl Repaint for ProxyRepaint {
+  fn request_repaint(&self) {
+    let _ = self.0.send_event(HostEvent::Repaint);
+  }
+
+  fn request_repaint_after(&self, delay: Duration) {
+    if let Some(at) = Instant::now().checked_add(delay) {
+      let _ = self.0.send_event(HostEvent::RepaintAt(at));
+    }
+  }
+}
+
+impl ApplicationHandler<HostEvent> for Host {
   fn resumed(&mut self, event_loop: &ActiveEventLoop) {
     if self.maybe_window.is_none() {
       match LiveWindow::new(event_loop, self.proxy.clone()) {
@@ -67,7 +112,14 @@ impl ApplicationHandler<AccessEvent> for Host {
       return;
     };
     live.access.process_event(&live.window, &event);
+    let redraw = matches!(event, WindowEvent::RedrawRequested);
     match live.event(event_loop, &mut self.app, event, &mut self.maybe_screenshot) {
+      Ok(()) if redraw => {
+        self.maybe_update_at = self.app.deadline(Instant::now());
+        if self.screenshot_exit && self.maybe_screenshot.is_none() {
+          event_loop.exit();
+        }
+      },
       Ok(()) => {},
       Err(error) => {
         self.maybe_failure = Some(error);
@@ -76,7 +128,18 @@ impl ApplicationHandler<AccessEvent> for Host {
     }
   }
 
-  fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AccessEvent) {
+  fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
+    let event = match event {
+      HostEvent::Accessibility(event) => event,
+      HostEvent::Repaint => {
+        self.wake();
+        return;
+      },
+      HostEvent::RepaintAt(at) => {
+        self.maybe_repaint_at = Some(self.maybe_repaint_at.map_or(at, |queued| queued.min(at)));
+        return;
+      },
+    };
     let Some(live) = self.maybe_window.as_mut().filter(|live| live.window.id() == event.window_id) else {
       return;
     };
@@ -91,10 +154,41 @@ impl ApplicationHandler<AccessEvent> for Host {
       AccessWindowEvent::AccessibilityDeactivated => {},
     }
   }
+
+  fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    let now = Instant::now();
+    let needs_update = self.maybe_update_at.is_some_and(|at| at <= now);
+    let needs_repaint = self.maybe_repaint_at.is_some_and(|at| at <= now);
+    if needs_update {
+      self.maybe_update_at = None;
+    }
+    if needs_repaint {
+      self.maybe_repaint_at = None;
+    }
+    if needs_update || needs_repaint {
+      self.wake();
+    }
+    let next = self.maybe_update_at.into_iter().chain(self.maybe_repaint_at).min();
+    event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+  }
+}
+
+impl Host {
+  fn wake(&mut self) {
+    if let Some(live) = &self.maybe_window
+      && live.window.is_minimized() != Some(true)
+    {
+      live.window.request_redraw();
+      return;
+    }
+    let now = Instant::now();
+    self.app.advance(now);
+    self.maybe_update_at = self.app.deadline(now);
+  }
 }
 
 impl LiveWindow {
-  fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AccessEvent>) -> Result<Self> {
+  fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<HostEvent>) -> Result<Self> {
     let mut attributes = Window::default_attributes()
       .with_title("ArtCraft")
       .with_inner_size(LogicalSize::new(t::WINDOW_WIDTH, t::WINDOW_HEIGHT))
@@ -220,6 +314,7 @@ impl LiveWindow {
   fn redraw(&mut self, app: &mut App, screenshot: &mut Option<PathBuf>) -> Result<()> {
     let size = self.window.inner_size();
     if size.width == 0 || size.height == 0 {
+      app.advance(Instant::now());
       return Ok(());
     }
     let started = Instant::now();
@@ -284,6 +379,13 @@ impl LiveWindow {
       Effect::OpenUrl(url) => {
         if let Err(error) = open::that_detached(url) {
           app.notify_error(format!("Could not open the browser: {error}"));
+        }
+      },
+      Effect::SaveMedia { gallery, token, filename } => {
+        if let Some(path) =
+          rfd::FileDialog::new().set_parent(self.window.as_ref()).set_file_name(filename).save_file()
+        {
+          app.save_media(gallery, &token, path);
         }
       },
     }

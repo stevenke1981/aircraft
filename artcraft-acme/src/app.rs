@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use accesskit::{Action as AccessAction, ActionData, ActionRequest, TreeUpdate};
@@ -16,25 +17,32 @@ use cosmic_text::{Action as EditAction, Motion};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::editor::PromptEditor;
+use crate::editor::secret::SecretEditor;
+use crate::overlay::{self, Overlay};
+use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
 use crate::shell::{Action, Page, Shell};
 use crate::theme as t;
 use crate::ui::Toast;
 use crate::ui::icons::Icons;
 use crate::ui::text::TextSystem;
-use crate::view_model::{CreationViewModel, Picker};
+use crate::view_model::Picker;
+use crate::workspace::{Account, GalleryId, LoginStatus, Workspace, is_http_url};
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) struct App {
-  model: Box<dyn CreationViewModel>,
+  workspace: Workspace,
   page: Page,
   sidebar: bool,
   maximized: bool,
-  maybe_picker: Option<Picker>,
+  maybe_picker: Option<PickerMenu>,
+  maybe_overlay: Option<Overlay>,
+  maybe_return_focus: Option<Action>,
   maybe_toast: Option<Toast>,
   maybe_focus_request: Option<Action>,
+  maybe_gallery_focus: Option<GalleryId>,
   theme: Theme,
   icons: Icons,
   layouts: LayoutEngine,
@@ -42,20 +50,30 @@ pub(crate) struct App {
   maybe_layout: Option<CachedLayout>,
   text: TextSystem,
   editor: PromptEditor,
+  username: PromptEditor,
+  password: SecretEditor,
   retained: RetainedTree,
   controls: Controls,
   focus: FocusManager,
   clicks: ClickDetector,
   started: Instant,
-  selecting_prompt: bool,
+  maybe_selecting: Option<Input>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Input {
+  Prompt,
+  Username,
+  Password,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
   Close,
   Minimize,
   Maximize,
-  OpenUrl(&'static str),
+  OpenUrl(String),
+  SaveMedia { gallery: GalleryId, token: String, filename: String },
 }
 
 pub(crate) struct Frame {
@@ -71,20 +89,25 @@ struct CachedLayout {
 }
 
 impl App {
-  pub fn new(model: Box<dyn CreationViewModel>, page: Page) -> Result<Self> {
+  pub fn new(workspace: Workspace, page: Page) -> Result<Self> {
     let mut text = TextSystem::new()?;
     let mut editor = PromptEditor::new(&mut text);
     if let Page::Create(media) = page {
-      editor.reset(&mut text, &model.draft(media).prompt);
+      editor.reset(&mut text, &workspace.model().draft(media).prompt);
     }
+    let mut username = PromptEditor::username(&mut text);
+    username.reset(&mut text, "");
     Ok(Self {
-      model,
+      workspace,
       page,
       sidebar: true,
       maximized: false,
       maybe_picker: None,
+      maybe_overlay: None,
+      maybe_return_focus: None,
       maybe_toast: None,
       maybe_focus_request: None,
+      maybe_gallery_focus: None,
       theme: t::artcraft(),
       icons: Icons::new()?,
       layouts: LayoutEngine::new(),
@@ -92,25 +115,29 @@ impl App {
       maybe_layout: None,
       text,
       editor,
+      username,
+      password: SecretEditor::new(),
       retained: RetainedTree::new(),
       controls: Controls::default(),
       focus: FocusManager::new(),
       clicks: ClickDetector::new(),
       started: Instant::now(),
-      selecting_prompt: false,
+      maybe_selecting: None,
     })
   }
 
   pub fn frame(&mut self, width: f32, height: f32, scale: f32) -> Result<Frame> {
+    self.advance(Instant::now());
     let node = Shell {
       page: self.page,
       sidebar: self.sidebar,
       maximized: self.maximized,
       maybe_picker: self.maybe_picker,
       maybe_toast: self.maybe_toast.as_ref(),
-      model: self.model.as_ref(),
+      maybe_overlay: self.maybe_overlay.as_ref(),
+      username: &self.username.text(),
     }
-    .view(width, height);
+    .view(&mut self.workspace, width, height);
     let roots = std::slice::from_ref(&node);
     self
       .retained
@@ -143,12 +170,46 @@ impl App {
     }
     let cached = self.maybe_layout.as_ref().context("missing ArtCraft layout")?;
     let (layout, snapshot) = (&cached.root, &cached.snapshot);
+    let previously_focused = self.focus.focused().and_then(|id| self.controls.action(id)).cloned();
     self.controls = Controls::collect(&node, layout, snapshot);
-    self.focus.set_order(self.controls.buttons.iter().map(|item| (item.id, true)));
-    if let Some(action) = self.maybe_focus_request.take()
-      && let Some(item) = self.controls.buttons.iter().find(|item| item.action == action)
+    let modal = self.maybe_overlay.is_some();
+    self.focus.set_order(self.controls.buttons.iter().filter_map(|item| {
+      (!modal || !matches!(item.action, Action::Minimize | Action::Maximize | Action::Close))
+        .then_some((item.id, true))
+    }));
+    let refresh_gallery_focus = self.maybe_gallery_focus.take_if(|id| !self.workspace.gallery(*id).store.loading);
+    if let Some(gallery) = refresh_gallery_focus.filter(|id| !modal && Some(*id) == GalleryId::for_page(self.page)) {
+      let first = self
+        .controls
+        .buttons
+        .iter()
+        .find(
+          |control| matches!(control.action, Action::OpenMedia(id, _) | Action::DismissJob(id, _) if id == gallery),
+        )
+        .or_else(|| {
+          self.controls.buttons.iter().find(|control| {
+        matches!(control.action, Action::GalleryOffset(id, _) | Action::MoreMedia(id, _) if id == gallery)
+      })
+        })
+        .map(|control| control.id);
+      if let Some(id) = first.or_else(|| self.controls.id(&Action::Navigate(self.page))) {
+        self.focus.request_focus(id);
+      }
+    } else if let Some(action) = self.maybe_focus_request.take() {
+      let fallback = if modal {
+        Action::CloseOverlay
+      } else if matches!(self.page, Page::Create(_)) {
+        Action::EditPrompt
+      } else {
+        Action::Navigate(self.page)
+      };
+      if let Some(id) = self.controls.id(&action).or_else(|| self.controls.id(&fallback)) {
+        self.focus.request_focus(id);
+      }
+    } else if self.focus.focused().is_none()
+      && let Some(id) = previously_focused.as_ref().and_then(|action| self.controls.id(action))
     {
-      self.focus.request_focus(item.id);
+      self.focus.request_focus(id);
     }
     let maybe_focus = self.focus.focused();
     let mut painter = Painter::with_clear(theme_color(t::CHROME));
@@ -158,6 +219,8 @@ impl App {
       snapshot,
       text: &mut self.text,
       editor: &mut self.editor,
+      username: &mut self.username,
+      password: &mut self.password,
       icons: &self.icons,
       scale,
       maybe_hover: self.clicks.hovered(),
@@ -166,13 +229,45 @@ impl App {
     }
     .paint(&mut painter, &node, layout)?;
     self.text.end_frame();
-    let mut access =
-      render::accessibility(&node, snapshot, &binding, &self.controls, maybe_focus, self.page, self.maybe_picker);
+    let mut access = render::accessibility(
+      &node,
+      snapshot,
+      &binding,
+      &self.controls,
+      maybe_focus,
+      render::AccessView {
+        page: self.page,
+        maybe_picker: self.maybe_picker.map(|menu| menu.picker),
+        maybe_dialog: self.maybe_overlay.as_ref().map(Overlay::name),
+      },
+    );
     if let Some(prompt) = self.controls.buttons.iter().find(|item| item.action == Action::EditPrompt) {
       self.editor.add_text_ranges(&mut access, to_access_id(prompt.id));
     }
     let scene = painter.finish_checked().map_err(|error| anyhow!("assemble ArtCraft scene: {error:?}"))?;
     Ok(Frame { scene, access })
+  }
+
+  pub fn advance(&mut self, now: Instant) {
+    self.workspace.frame(self.page, now);
+    if let Some(notice) = self.workspace.maybe_notice.take() {
+      self.maybe_toast = Some(notice);
+    }
+    match &self.maybe_overlay {
+      Some(Overlay::SignIn) if matches!(self.workspace.account, Account::SignedIn(_)) => self.close_overlay(),
+      Some(Overlay::Media { gallery, token, .. }) if self.workspace.item(*gallery, token).is_none() => {
+        self.close_overlay()
+      },
+      _ => {},
+    }
+  }
+
+  pub fn deadline(&self, now: Instant) -> Option<Instant> {
+    self.workspace.deadline(now)
+  }
+
+  pub fn save_media(&mut self, gallery: GalleryId, token: &str, path: PathBuf) {
+    self.workspace.download(gallery, token, path);
   }
 
   pub fn set_maximized(&mut self, value: bool) {
@@ -184,8 +279,8 @@ impl App {
   }
 
   pub fn pointer_move(&mut self, point: Point<Logical>) -> bool {
-    if self.selecting_prompt {
-      self.editor.pointer(&mut self.text, point, true);
+    if let Some(input) = self.maybe_selecting {
+      self.move_text_pointer(input, point, true);
       return true;
     }
     let before = self.clicks.hovered();
@@ -205,11 +300,12 @@ impl App {
     if pressed {
       let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
       if let Some(id) = maybe_hit {
-        self.focus.request_focus(id);
-        if self.controls.action(id) == Some(&Action::EditPrompt) {
+        if self.focus.request_focus(id)
+          && let Some(input) = self.editing_input()
+        {
           self.maybe_picker = None;
-          self.editor.pointer(&mut self.text, point, false);
-          self.selecting_prompt = true;
+          self.move_text_pointer(input, point, false);
+          self.maybe_selecting = Some(input);
           return None;
         }
       } else {
@@ -217,7 +313,7 @@ impl App {
         self.focus.clear_focus();
       }
     }
-    if std::mem::take(&mut self.selecting_prompt) {
+    if self.maybe_selecting.take().is_some() {
       return None;
     }
     self
@@ -231,13 +327,14 @@ impl App {
   }
 
   pub fn window_blur(&mut self) {
-    self.selecting_prompt = false;
+    self.maybe_selecting = None;
     self.clicks.cancel();
     self.editor.preedit.clear();
+    self.username.preedit.clear();
   }
 
   pub fn wheel(&mut self, point: Point<Logical>, lines: i32) -> bool {
-    if self.editor.bounds.contains(point) && matches!(self.page, Page::Create(_)) {
+    if self.maybe_overlay.is_none() && self.editor.bounds.contains(point) && matches!(self.page, Page::Create(_)) {
       self.editor.scroll(&mut self.text, lines);
       true
     } else {
@@ -246,23 +343,34 @@ impl App {
   }
 
   pub fn editing(&self) -> bool {
-    self.focus.focused().and_then(|id| self.controls.action(id)) == Some(&Action::EditPrompt)
+    matches!(self.editing_input(), Some(Input::Prompt | Input::Username))
   }
 
   pub fn caret(&self) -> Point<Logical> {
-    self.editor.caret()
+    if self.editing_input() == Some(Input::Username) {
+      self.username.caret()
+    } else {
+      self.editor.caret()
+    }
   }
 
   pub fn ime_preedit(&mut self, preedit: String) {
-    if self.editing() {
-      self.editor.preedit = preedit;
+    match self.editing_input() {
+      Some(Input::Prompt) => self.editor.preedit = preedit,
+      Some(Input::Username) => self.username.preedit = one_line(&preedit),
+      _ => {},
     }
   }
 
   pub fn ime_commit(&mut self, value: &str) {
     self.editor.preedit.clear();
-    if self.editing() && self.editor.insert(&mut self.text, value) {
-      self.sync_prompt();
+    self.username.preedit.clear();
+    match self.editing_input() {
+      Some(Input::Prompt) if self.editor.insert(&mut self.text, value) => self.sync_prompt(),
+      Some(Input::Username) => {
+        self.username.insert(&mut self.text, &one_line(value));
+      },
+      _ => {},
     }
   }
 
@@ -280,34 +388,65 @@ impl App {
     };
     match key {
       Key::Named(NamedKey::Tab) => {
-        if let Some(picker) = self.maybe_picker.take() {
-          self.focus_action(&Action::TogglePicker(picker));
+        let target = self.focus.focus_next(modifiers.shift_key()).and_then(|id| self.controls.action(id));
+        if self.maybe_picker.is_some()
+          && !matches!(target, Some(Action::Choose(_, _) | Action::PickerOffset(_) | Action::TogglePicker(_)))
+        {
+          self.maybe_picker = None;
         }
-        self.focus.focus_next(modifiers.shift_key());
         self.editor.preedit.clear();
+        self.username.preedit.clear();
+        return None;
+      },
+      Key::Named(NamedKey::Escape) if self.maybe_overlay.is_some() => {
+        if matches!(self.maybe_overlay, Some(Overlay::Media { confirm_delete: true, .. })) {
+          return self.dispatch(Action::CancelDelete);
+        }
+        self.close_overlay();
         return None;
       },
       Key::Named(NamedKey::Escape) if self.maybe_picker.is_some() => {
         self.close_picker();
         return None;
       },
-      Key::Named(NamedKey::Enter) if shortcut && self.editing() && self.editor.preedit.is_empty() && !repeat => {
+      Key::Named(NamedKey::Enter)
+        if shortcut && self.editing_input() == Some(Input::Prompt) && self.editor.preedit.is_empty() && !repeat =>
+      {
         return self.dispatch(Action::Generate);
+      },
+      Key::Named(NamedKey::Enter)
+        if !repeat && self.editing_input() == Some(Input::Username) && self.username.preedit.is_empty() =>
+      {
+        self.focus_action(&Action::EditPassword);
+        return None;
+      },
+      Key::Named(NamedKey::Enter) if !repeat && self.editing_input() == Some(Input::Password) => {
+        return self.dispatch(Action::SubmitPassword);
+      },
+      Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+        if !repeat && matches!(self.maybe_overlay, Some(Overlay::Media { confirm_delete: false, .. })) =>
+      {
+        self.step_media(key == Key::Named(NamedKey::ArrowLeft));
+        return None;
       },
       _ => {},
     }
-    if self.editing() {
-      self.editor_key(key, text, modifiers, shortcut);
+    if let Some(input) = self.editing_input() {
+      if input == Input::Password {
+        self.password_key(key, text, modifiers.shift_key(), shortcut);
+      } else {
+        self.editor_key(input, key, text, modifiers.shift_key(), shortcut);
+      }
       return None;
     }
-    if let Some(picker) = self.maybe_picker {
+    if let Some(menu) = self.maybe_picker {
       match key {
         Key::Named(NamedKey::ArrowUp) => {
-          self.picker_step(picker, true);
+          self.picker_step(menu, true);
           return None;
         },
         Key::Named(NamedKey::ArrowDown) => {
-          self.picker_step(picker, false);
+          self.picker_step(menu, false);
           return None;
         },
         _ => {},
@@ -334,16 +473,21 @@ impl App {
         self.focus.request_focus(id);
         return self.dispatch(action);
       },
-      (AccessAction::Expand, Action::TogglePicker(picker)) if self.maybe_picker != Some(picker) => {
+      (AccessAction::Expand, Action::TogglePicker(picker)) if self.open_picker_kind() != Some(picker) => {
         self.open_picker(picker)
       },
-      (AccessAction::Collapse, Action::TogglePicker(picker)) if self.maybe_picker == Some(picker) => {
+      (AccessAction::Collapse, Action::TogglePicker(picker)) if self.open_picker_kind() == Some(picker) => {
         self.close_picker()
       },
       (AccessAction::SetValue, Action::EditPrompt) => {
         if let Some(ActionData::Value(text)) = request.data {
           self.editor.reset(&mut self.text, &text);
           self.sync_prompt();
+        }
+      },
+      (AccessAction::SetValue, Action::EditUsername) => {
+        if let Some(ActionData::Value(text)) = request.data {
+          self.username.reset(&mut self.text, &one_line(&text));
         }
       },
       (AccessAction::SetTextSelection, Action::EditPrompt) => {
@@ -361,64 +505,82 @@ impl App {
     self.maybe_toast = Some(Toast { text, error: true });
   }
 
-  fn editor_key(&mut self, key: Key<&str>, printable: Option<&str>, modifiers: ModifiersState, shortcut: bool) {
-    if !self.editor.preedit.is_empty() {
+  fn editing_input(&self) -> Option<Input> {
+    match self.controls.action(self.focus.focused()?)? {
+      Action::EditPrompt => Some(Input::Prompt),
+      Action::EditUsername => Some(Input::Username),
+      Action::EditPassword => Some(Input::Password),
+      _ => None,
+    }
+  }
+
+  fn move_text_pointer(&mut self, input: Input, point: Point<Logical>, drag: bool) {
+    match input {
+      Input::Prompt => self.editor.pointer(&mut self.text, point, drag),
+      Input::Username => self.username.pointer(&mut self.text, point, drag),
+      Input::Password => self.password.pointer(point, drag),
+    }
+  }
+
+  fn editor_key(&mut self, input: Input, key: Key<&str>, printable: Option<&str>, shift: bool, shortcut: bool) {
+    let editor = if input == Input::Username { &mut self.username } else { &mut self.editor };
+    if !editor.preedit.is_empty() {
       return;
     }
     let changed = match key {
-      Key::Character(letter) if shortcut => self.edit_shortcut(letter, modifiers.shift_key()),
-      Key::Named(NamedKey::Backspace) => self.editor.edit(&mut self.text, EditAction::Backspace),
-      Key::Named(NamedKey::Delete) => self.editor.edit(&mut self.text, EditAction::Delete),
-      Key::Named(NamedKey::Enter) if !shortcut => self.editor.edit(&mut self.text, EditAction::Enter),
+      Key::Character(letter) if shortcut => match edit_shortcut(editor, &mut self.text, input, letter, shift) {
+        Ok(changed) => changed,
+        Err(error) => {
+          self.notify_error(error);
+          false
+        },
+      },
+      Key::Named(NamedKey::Backspace) => editor.edit(&mut self.text, EditAction::Backspace),
+      Key::Named(NamedKey::Delete) => editor.edit(&mut self.text, EditAction::Delete),
+      Key::Named(NamedKey::Enter) if !shortcut && input == Input::Prompt => {
+        editor.edit(&mut self.text, EditAction::Enter)
+      },
       Key::Named(named) if let Some(motion) = editor_motion(named, shortcut) => {
-        self.editor.move_cursor(&mut self.text, motion, modifiers.shift_key());
+        editor.move_cursor(&mut self.text, motion, shift);
         false
       },
       _ => printable
         .filter(|value| !shortcut && value.chars().all(|character| !character.is_control()))
-        .is_some_and(|value| self.editor.insert(&mut self.text, value)),
+        .is_some_and(|value| editor.insert(&mut self.text, value)),
     };
-    if changed {
+    if changed && input == Input::Prompt {
       self.sync_prompt();
     }
   }
 
-  fn edit_shortcut(&mut self, letter: &str, shift: bool) -> bool {
-    match letter.to_ascii_lowercase().as_str() {
-      "a" => {
-        self.editor.select_all(&mut self.text);
-        false
+  fn password_key(&mut self, key: Key<&str>, printable: Option<&str>, shift: bool, shortcut: bool) {
+    match key {
+      Key::Character(letter) if shortcut && letter.eq_ignore_ascii_case("a") => self.password.select_all(),
+      Key::Character(letter) if shortcut && letter.eq_ignore_ascii_case("v") => match read_clipboard() {
+        Ok(value) => self.password.insert(&value),
+        Err(error) => self.notify_error(error),
       },
-      "z" => self.editor.history(&mut self.text, shift),
-      "y" => self.editor.history(&mut self.text, true),
-      "c" | "x" => {
-        let Some(selected) = self.editor.selected_text() else {
-          return false;
-        };
-        let copied = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(selected));
-        match copied {
-          Ok(()) if letter.eq_ignore_ascii_case("x") => self.editor.edit(&mut self.text, EditAction::Delete),
-          Ok(()) => false,
-          Err(error) => {
-            self.notify_error(format!("Could not copy the prompt: {error}"));
-            false
-          },
+      Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+        self.password.delete(key == Key::Named(NamedKey::Backspace))
+      },
+      Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+        self.password.move_by(key == Key::Named(NamedKey::ArrowLeft), shift)
+      },
+      Key::Named(NamedKey::Home | NamedKey::End) => {
+        self.password.move_to_end(key == Key::Named(NamedKey::Home), shift)
+      },
+      _ if !shortcut => {
+        if let Some(value) = printable {
+          self.password.insert(value);
         }
       },
-      "v" => match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-        Ok(value) => self.editor.insert(&mut self.text, &value),
-        Err(error) => {
-          self.notify_error(format!("Could not paste text: {error}"));
-          false
-        },
-      },
-      _ => false,
+      _ => {},
     }
   }
 
   fn sync_prompt(&mut self) {
     if let Page::Create(media) = self.page {
-      self.model.set_prompt(media, self.editor.text());
+      self.workspace.model_mut().set_prompt(media, self.editor.text());
     }
   }
 
@@ -427,115 +589,321 @@ impl App {
   }
 
   fn dispatch(&mut self, action: Action) -> Option<Effect> {
-    if !matches!(action, Action::TogglePicker(_) | Action::Choose(_, _)) {
+    if !matches!(action, Action::TogglePicker(_) | Action::Choose(_, _) | Action::PickerOffset(_)) {
       self.maybe_picker = None;
     }
     if action != Action::EditPrompt {
       self.editor.preedit.clear();
     }
+    if action != Action::EditUsername {
+      self.username.preedit.clear();
+    }
     match action {
       Action::Navigate(page) => {
         if page != self.page {
+          self.maybe_gallery_focus = None;
           self.page = page;
           self.maybe_toast = None;
           if let Page::Create(media) = page {
-            self.editor.reset(&mut self.text, &self.model.draft(media).prompt);
+            self.editor.reset(&mut self.text, &self.workspace.model().draft(media).prompt);
             self.maybe_focus_request = Some(Action::EditPrompt);
           }
         }
       },
       Action::ToggleSidebar => self.sidebar = !self.sidebar,
       Action::SignIn => {
-        self.maybe_toast = Some(Toast { text: "Sign-in is unavailable in the offline preview.".into(), error: false })
+        let overlay = if matches!(self.workspace.account, Account::SignedIn(_)) {
+          Overlay::Account
+        } else {
+          Overlay::SignIn
+        };
+        self.open_overlay(overlay, Action::SignIn);
+      },
+      Action::CloseOverlay => self.close_overlay(),
+      Action::SignInBrowser => {
+        self.password.take();
+        self.maybe_toast = None;
+        self.workspace.sign_in_browser();
+        if self.workspace.login.busy() {
+          self.maybe_focus_request = Some(Action::CloseOverlay);
+        }
+      },
+      Action::SubmitPassword => {
+        self.maybe_toast = None;
+        self.workspace.sign_in_password(self.username.text(), self.password.take());
+        self.maybe_focus_request =
+          Some(if self.workspace.login.busy() { Action::CloseOverlay } else { Action::EditPassword });
+      },
+      Action::OpenApproval => {
+        if let LoginStatus::Browser(Some(approval)) = &self.workspace.login
+          && is_http_url(&approval.url)
+        {
+          return Some(Effect::OpenUrl(approval.url.clone()));
+        }
+      },
+      Action::CopyApproval => {
+        if let LoginStatus::Browser(Some(approval)) = &self.workspace.login {
+          self.copy(approval.code.clone(), "Sign-in code copied.");
+        }
       },
       Action::DismissToast => {
         self.maybe_toast = None;
-        if matches!(self.page, Page::Create(_)) {
+        if self.maybe_overlay.is_some() {
+          self.maybe_focus_request = Some(Action::CloseOverlay);
+        } else if matches!(self.page, Page::Create(_)) {
           self.maybe_focus_request = Some(Action::EditPrompt);
         }
       },
-      Action::Resource(resource) => return Some(Effect::OpenUrl(resource.url())),
-      Action::OpenWebTool(page) => return Some(Effect::OpenUrl(page.web_url())),
+      Action::Resource(resource) => return Some(Effect::OpenUrl(resource.url().into())),
+      Action::OpenWebTool(page) => return Some(Effect::OpenUrl(page.web_url().into())),
       Action::Minimize => return Some(Effect::Minimize),
       Action::Maximize => return Some(Effect::Maximize),
       Action::Close => return Some(Effect::Close),
-      Action::EditPrompt => {},
+      Action::EditPrompt | Action::EditUsername | Action::EditPassword => {},
       Action::TogglePicker(picker) => {
-        if self.maybe_picker == Some(picker) {
+        if self.open_picker_kind() == Some(picker) {
           self.close_picker();
         } else {
           self.open_picker(picker);
         }
       },
       Action::Choose(picker, id) => {
-        if self.maybe_picker == Some(picker)
+        if self.open_picker_kind() == Some(picker)
           && let Page::Create(media) = self.page
         {
-          self.model.select(media, picker, &id);
+          self.workspace.model_mut().select(media, picker, &id);
           self.close_picker();
         }
       },
+      Action::PickerOffset(index) => self.focus_option(index),
       Action::Generate => {
         if let Page::Create(media) = self.page {
-          match self.model.generate(media) {
-            Ok(text) => self.maybe_toast = Some(Toast { text, error: false }),
-            Err(text) => self.notify_error(text),
+          if let Some(problem) = self.workspace.generate_problem(media) {
+            self.notify_error(problem.into());
+          } else if !self.workspace.is_mock() && matches!(self.workspace.account, Account::SignedOut) {
+            self.open_overlay(Overlay::SignIn, Action::Generate);
+          } else {
+            self.workspace.generate(media);
           }
+        }
+      },
+      Action::RetryModels(media) => self.workspace.retry_models(media),
+      Action::RetryPrice(media) => self.workspace.retry_price(media),
+      Action::GalleryOffset(gallery, index) => {
+        self.workspace.gallery_mut(gallery).offset = index;
+        self.maybe_gallery_focus = Some(gallery);
+      },
+      Action::MoreMedia(gallery, offset) => {
+        self.workspace.load_more(gallery, Some(offset));
+        self.maybe_gallery_focus = Some(gallery);
+      },
+      Action::DismissJob(gallery, token) => self.workspace.gallery_mut(gallery).store.dismiss(&token),
+      Action::OpenMedia(gallery, token) => {
+        if self.workspace.item(gallery, &token).is_some() {
+          self.workspace.request_prompt(gallery, &token, Instant::now());
+          self.open_overlay(
+            Overlay::Media { gallery, token: token.clone(), confirm_delete: false },
+            Action::OpenMedia(gallery, token),
+          );
+        }
+      },
+      Action::StepMedia(previous) => self.step_media(previous),
+      Action::CopyPrompt => {
+        if let Some(Overlay::Media { gallery, token, .. }) = &self.maybe_overlay
+          && let Some(item) = self.workspace.item(*gallery, token)
+          && let Some(prompt) = self.workspace.prompt(item)
+        {
+          self.copy(prompt.to_owned(), "Prompt copied.");
+        }
+      },
+      Action::Download => {
+        if let Some(Overlay::Media { gallery, token, .. }) = &self.maybe_overlay
+          && let Some(item) = self.workspace.item(*gallery, token).filter(|item| self.workspace.can_download(item))
+        {
+          return Some(Effect::SaveMedia {
+            gallery: *gallery,
+            token: token.clone(),
+            filename: overlay::download_name(item),
+          });
+        }
+      },
+      Action::ConfirmDelete | Action::CancelDelete => {
+        if let Some(Overlay::Media { confirm_delete, .. }) = &mut self.maybe_overlay {
+          *confirm_delete = action == Action::ConfirmDelete;
+          self.maybe_toast = None;
+          self.maybe_focus_request = Some(if *confirm_delete { Action::CancelDelete } else { Action::ConfirmDelete });
+        }
+      },
+      Action::DeleteMedia => {
+        if let Some(Overlay::Media { gallery, token, confirm_delete: true }) = &self.maybe_overlay {
+          self.maybe_toast = None;
+          self.workspace.delete(*gallery, token.clone(), Instant::now());
+          self.maybe_focus_request = Some(Action::CancelDelete);
         }
       },
     }
     None
   }
 
+  fn open_overlay(&mut self, overlay: Overlay, from: Action) {
+    let focus = match overlay {
+      Overlay::SignIn if !self.workspace.login.busy() => Action::SignInBrowser,
+      _ => Action::CloseOverlay,
+    };
+    self.maybe_overlay = Some(overlay);
+    self.maybe_gallery_focus = None;
+    self.maybe_return_focus = Some(from);
+    self.maybe_focus_request = Some(focus);
+    self.maybe_toast = None;
+  }
+
+  fn close_overlay(&mut self) {
+    if matches!(self.maybe_overlay.take(), Some(Overlay::SignIn)) {
+      self.password.take();
+      self.username.reset(&mut self.text, "");
+    }
+    self.maybe_focus_request = self.maybe_return_focus.take();
+  }
+
+  fn step_media(&mut self, previous: bool) {
+    let Some(Overlay::Media { gallery, token, confirm_delete: false }) = &mut self.maybe_overlay else {
+      return;
+    };
+    let tokens = self.workspace.gallery(*gallery).store.ordered_tokens();
+    let Some(index) = tokens.iter().position(|value| value == token) else {
+      return;
+    };
+    let next = if previous { index.checked_sub(1) } else { Some(index + 1) };
+    if let Some(target) = next.and_then(|i| tokens.get(i)) {
+      token.clone_from(target);
+      self.workspace.request_prompt(*gallery, token, Instant::now());
+      self.maybe_toast = None;
+      if next == Some(0) || next == Some(tokens.len() - 1) {
+        self.maybe_focus_request = Some(Action::StepMedia(!previous));
+      }
+    }
+  }
+
+  fn copy(&mut self, text: String, message: &str) {
+    match write_clipboard(text) {
+      Ok(()) => self.maybe_toast = Some(Toast { text: message.into(), error: false }),
+      Err(error) => self.notify_error(error),
+    }
+  }
+
   fn open_picker(&mut self, picker: Picker) {
     let Page::Create(media) = self.page else {
       return;
     };
-    let choices = self.model.choices(media, picker);
-    let maybe_choice = self
-      .model
-      .draft(media)
-      .selections
-      .get(&picker)
-      .and_then(|id| choices.iter().find(|choice| &choice.id == id))
-      .or_else(|| choices.first());
-    if let Some(choice) = maybe_choice {
-      self.maybe_picker = Some(picker);
-      self.maybe_focus_request = Some(Action::Choose(picker, choice.id.clone()));
+    let model = self.workspace.model();
+    let choices = model.choices(media, picker);
+    if !choices.is_empty() {
+      let index = model
+        .draft(media)
+        .selections
+        .get(&picker)
+        .and_then(|id| choices.iter().position(|choice| &choice.id == id))
+        .unwrap_or(0);
+      self.maybe_picker = Some(PickerMenu { picker, start: 0 });
+      self.focus_option(index);
     }
   }
 
   fn close_picker(&mut self) {
-    if let Some(picker) = self.maybe_picker.take() {
-      self.maybe_focus_request = Some(Action::TogglePicker(picker));
+    if let Some(menu) = self.maybe_picker.take() {
+      self.maybe_focus_request = Some(Action::TogglePicker(menu.picker));
     }
   }
 
-  fn picker_step(&mut self, picker: Picker, reverse: bool) {
-    let ids: Vec<_> = self
-      .controls
-      .buttons
-      .iter()
-      .filter(|item| matches!(item.action, Action::Choose(choice, _) if choice == picker))
-      .map(|item| item.id)
-      .collect();
-    if ids.is_empty() {
+  fn open_picker_kind(&self) -> Option<Picker> {
+    self.maybe_picker.map(|menu| menu.picker)
+  }
+
+  fn picker_step(&mut self, menu: PickerMenu, reverse: bool) {
+    let Page::Create(media) = self.page else {
+      return;
+    };
+    let choices = self.workspace.model().choices(media, menu.picker);
+    if choices.is_empty() {
       return;
     }
-    let current = ids.iter().position(|id| Some(*id) == self.focus.focused()).unwrap_or(0);
-    let next = if reverse {
-      (current + ids.len() - 1) % ids.len()
-    } else {
-      (current + 1) % ids.len()
+    let current = self.focus.focused().and_then(|id| self.controls.action(id)).and_then(|action| match action {
+      Action::Choose(picker, id) if *picker == menu.picker => choices.iter().position(|choice| &choice.id == id),
+      _ => None,
+    });
+    let next = current.map_or(menu.start, |index| {
+      if reverse {
+        (index + choices.len() - 1) % choices.len()
+      } else {
+        (index + 1) % choices.len()
+      }
+    });
+    self.focus_option(next);
+  }
+
+  fn focus_option(&mut self, index: usize) {
+    let (Some(menu), Page::Create(media)) = (&mut self.maybe_picker, self.page) else {
+      return;
     };
-    self.focus.request_focus(ids[next]);
+    if let Some(choice) = self.workspace.model().choices(media, menu.picker).get(index) {
+      menu.start = index / OPTIONS_PER_PAGE * OPTIONS_PER_PAGE;
+      let action = Action::Choose(menu.picker, choice.id.clone());
+      if self.focus_action(&action).is_none() {
+        self.maybe_focus_request = Some(action);
+      }
+    }
   }
 
   fn focus_action(&mut self, action: &Action) -> Option<NodeId> {
-    let id = self.controls.buttons.iter().find(|item| &item.action == action)?.id;
-    self.focus.request_focus(id);
-    Some(id)
+    let id = self.controls.id(action)?;
+    self.focus.request_focus(id).then_some(id)
   }
+}
+
+fn edit_shortcut(
+  editor: &mut PromptEditor,
+  text: &mut TextSystem,
+  input: Input,
+  letter: &str,
+  shift: bool,
+) -> Result<bool, String> {
+  Ok(match letter.to_ascii_lowercase().as_str() {
+    "a" => {
+      editor.select_all(text);
+      false
+    },
+    "z" => editor.history(text, shift),
+    "y" => editor.history(text, true),
+    "c" | "x" => {
+      let Some(selected) = editor.selected_text() else {
+        return Ok(false);
+      };
+      write_clipboard(selected)?;
+      letter.eq_ignore_ascii_case("x") && editor.edit(text, EditAction::Delete)
+    },
+    "v" => {
+      let value = read_clipboard()?;
+      let value = if input == Input::Username { one_line(&value) } else { value };
+      editor.insert(text, &value)
+    },
+    _ => false,
+  })
+}
+
+fn one_line(value: &str) -> String {
+  value.chars().filter(|character| !character.is_control()).collect()
+}
+
+fn read_clipboard() -> Result<String, String> {
+  arboard::Clipboard::new()
+    .and_then(|mut clipboard| clipboard.get_text())
+    .map_err(|error| format!("Could not paste text: {error}"))
+}
+
+fn write_clipboard(value: String) -> Result<(), String> {
+  arboard::Clipboard::new()
+    .and_then(|mut clipboard| clipboard.set_text(value))
+    .map_err(|error| format!("Could not copy text: {error}"))
 }
 
 fn editor_motion(key: NamedKey, shortcut: bool) -> Option<Motion> {

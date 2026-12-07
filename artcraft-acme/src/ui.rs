@@ -68,8 +68,15 @@ pub(crate) fn toast(toast: &Toast) -> Node {
       column()
         .flex_1()
         .gap(t::XS)
-        .child(hud(if toast.error { "Error" } else { "ArtCraft preview" }, color))
-        .child(label_builder(&toast.text).font_size(t::BODY_SIZE).wrap(LabelWrap::Word).live(live).build()),
+        .child(hud(if toast.error { "Error" } else { "ArtCraft" }, color))
+        .child(
+          label_builder(&toast.text)
+            .font_size(t::BODY_SIZE)
+            .wrap(LabelWrap::Word)
+            .max_h(Length::px(t::FIELD_HEIGHT))
+            .live(live)
+            .build(),
+        ),
     )
     .child(icon_control("dismiss-toast", "Dismiss notification", "close").on_click(Action::DismissToast))
     .build()

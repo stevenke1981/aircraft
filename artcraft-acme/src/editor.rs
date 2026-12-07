@@ -1,6 +1,7 @@
 //! Multiline prompt editing. Cosmic Text owns cursor locations and text ranges.
 
 mod access;
+pub(crate) mod secret;
 
 use acme_core::{Logical, Painter, Point, Rect, Rgba8Image};
 use anyhow::Result;
@@ -19,6 +20,7 @@ pub(crate) struct PromptEditor {
   pub preedit: String,
   pub bounds: Rect<Logical>,
   scale: f32,
+  image_id: u64,
   revision: u64,
   maybe_raster: Option<EditorRaster>,
 }
@@ -30,6 +32,14 @@ struct EditorRaster {
 
 impl PromptEditor {
   pub fn new(text: &mut TextSystem) -> Self {
+    Self::with_image_id(text, EDITOR_IMAGE)
+  }
+
+  pub fn username(text: &mut TextSystem) -> Self {
+    Self::with_image_id(text, EDITOR_IMAGE + 2)
+  }
+
+  fn with_image_id(text: &mut TextSystem, image_id: u64) -> Self {
     let buffer = Buffer::new(&mut text.fonts, Metrics::new(t::BODY_SIZE, t::BODY_SIZE * t::LINE_HEIGHT));
     Self {
       editor: Editor::new(buffer),
@@ -38,6 +48,7 @@ impl PromptEditor {
       preedit: String::new(),
       bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
       scale: 1.0,
+      image_id,
       revision: 0,
       maybe_raster: None,
     }
@@ -84,7 +95,7 @@ impl PromptEditor {
         |x, y, w, h, ink| bitmap.fill(x, y, w, h, ink),
       );
       self.revision = self.revision.wrapping_add(1);
-      self.maybe_raster = Some(EditorRaster { image: bitmap.image(EDITOR_IMAGE, self.revision)?, focused });
+      self.maybe_raster = Some(EditorRaster { image: bitmap.image(self.image_id, self.revision)?, focused });
       self.editor.set_redraw(false);
     }
     if let Some(raster) = &self.maybe_raster {
@@ -95,7 +106,7 @@ impl PromptEditor {
       let clip_width = (bounds.origin.x.get() + bounds.size.width.get() - at.x.get()).max(0.0);
       let rect = Rect::new(at.x.get(), at.y.get(), clip_width, t::BODY_SIZE * t::LINE_HEIGHT);
       painter.with_clip(bounds, |painter| {
-        text.paint(painter, EDITOR_IMAGE + 1, rect, &self.preedit, TextStyle::body(t::ACCENT_INK), scale)
+        text.paint(painter, self.image_id + 1, rect, &self.preedit, TextStyle::body(t::ACCENT_INK), scale)
       })?;
     }
     Ok(())

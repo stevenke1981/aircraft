@@ -15,6 +15,7 @@ pub(crate) struct Diagnostics {
   pub page: Page,
   pub maybe_screenshot: Option<PathBuf>,
   pub screenshot_exit: bool,
+  pub mock: bool,
 }
 
 impl Diagnostics {
@@ -30,7 +31,8 @@ impl Diagnostics {
       !screenshot_exit || maybe_screenshot.is_some(),
       "ARTCRAFT_SCREENSHOT_EXIT=1 requires ARTCRAFT_SCREENSHOT"
     );
-    Ok(Self { page, maybe_screenshot, screenshot_exit })
+    let mock = env::var_os("ARTCRAFT_MOCK").as_deref() == Some(OsStr::new("1"));
+    Ok(Self { page, maybe_screenshot, screenshot_exit, mock })
   }
 }
 

@@ -1,8 +1,10 @@
 use super::*;
 
 use accesskit::{Node, Role, TextSelection, Toggled};
+use artcraft_core::backend::wire::SessionUser;
+use artcraft_core::backend::{Event, Modality};
+use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
 
-use crate::mock::MockViewModel;
 use crate::view_model::Media;
 
 #[test]
@@ -38,14 +40,14 @@ fn multiline_draft_and_accesskit_selection_survive_unicode_and_page_switch() {
   app.focus_action(&Action::EditPrompt).unwrap();
   let first_line = "臺灣 e\u{301} 🌙";
   app.ime_commit(first_line);
-  assert_eq!(app.model.draft(Media::Image).prompt, first_line);
+  assert_eq!(app.workspace.model().draft(Media::Image).prompt, first_line);
   app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
   let with_break = format!("{first_line}\n");
-  assert_eq!(app.model.draft(Media::Image).prompt, with_break);
+  assert_eq!(app.workspace.model().draft(Media::Image).prompt, with_break);
 
   app.dispatch(Action::Navigate(Page::Create(Media::Audio)));
   minimum_frame(&mut app);
-  assert!(app.model.draft(Media::Audio).prompt.is_empty());
+  assert!(app.workspace.model().draft(Media::Audio).prompt.is_empty());
   app.dispatch(Action::Navigate(Page::Create(Media::Image)));
   let frame = minimum_frame(&mut app);
   assert_eq!(app.editor.text(), with_break);
@@ -82,7 +84,7 @@ fn multiline_draft_and_accesskit_selection_survive_unicode_and_page_switch() {
 #[test]
 fn create_controls_fit_at_minimum_with_toast_and_picker_open() {
   let mut app = image_app();
-  app.model.set_prompt(Media::Image, "A quiet harbor".into());
+  app.workspace.model_mut().set_prompt(Media::Image, "A quiet harbor".into());
   app.dispatch(Action::Generate);
   app.open_picker(Picker::Aspect);
   let frame = minimum_frame(&mut app);
@@ -102,8 +104,115 @@ fn create_controls_fit_at_minimum_with_toast_and_picker_open() {
   }
 }
 
+#[test]
+fn sign_in_modal_preserves_the_draft_and_hides_password_from_accessibility() {
+  let mut app = image_app();
+  app.workspace.model_mut().set_prompt(Media::Image, "A paper boat".into());
+  minimum_frame(&mut app);
+  app.dispatch(Action::SignIn);
+  let frame = minimum_frame(&mut app);
+  assert!(find_node(&frame, Role::Dialog, "Sign in to ArtCraft").is_modal());
+  assert!(frame.access.nodes.iter().all(|(_, node)| node.role() != Role::MultilineTextInput));
+  app.focus_action(&Action::EditPassword).unwrap();
+  let secret = "synthetic-test-input";
+  app.key(Key::Character(secret), Some(secret), ModifiersState::empty(), false);
+
+  let frame = minimum_frame(&mut app);
+  let password = find_node(&frame, Role::PasswordInput, "Password");
+  assert!(password.value().is_none() && password.children().is_empty());
+  assert!(frame.access.nodes.iter().all(|(_, node)| {
+    [node.label(), node.value(), node.description()]
+      .into_iter()
+      .flatten()
+      .all(|part| !part.contains(secret))
+  }));
+  app.key(Key::Named(NamedKey::Escape), None, ModifiersState::empty(), false);
+  let frame = minimum_frame(&mut app);
+  assert_eq!(frame.access.focus, to_access_id(app.controls.id(&Action::SignIn).unwrap()));
+  assert!(app.password.take().is_empty());
+  assert_eq!(app.workspace.model().draft(Media::Image).prompt, "A paper boat");
+}
+
+#[test]
+fn lightbox_arrow_navigation_and_confirmed_delete_follow_the_focused_file() {
+  let mut app = App::new(Workspace::mock(), Page::Library).unwrap();
+  let frame = minimum_frame(&mut app);
+  let ids = app.workspace.gallery(GalleryId::Library).store.ordered_tokens();
+  let open = Action::OpenMedia(GalleryId::Library, ids[0].clone());
+  let hit = app.controls.id(&open).unwrap();
+  let found = frame.access.nodes.iter().find(|(id, _)| *id == to_access_id(hit)).unwrap();
+  assert_eq!(found.1.role(), Role::Button);
+  assert!(found.1.supports_action(AccessAction::Click));
+  app.access_action(ActionRequest { action: AccessAction::Click, target: to_access_id(hit), data: None });
+  let frame = minimum_frame(&mut app);
+  assert!(find_node(&frame, Role::Dialog, "Media preview").is_modal());
+  app.key(Key::Named(NamedKey::ArrowRight), None, ModifiersState::empty(), false);
+  assert!(matches!(&app.maybe_overlay, Some(Overlay::Media { token, .. }) if token == &ids[1]));
+  minimum_frame(&mut app);
+  app.dispatch(Action::ConfirmDelete);
+  let frame = minimum_frame(&mut app);
+  assert!(find_node(&frame, Role::Dialog, "Delete this file?").is_modal());
+  app.key(Key::Named(NamedKey::Escape), None, ModifiersState::empty(), false);
+  assert!(app.workspace.item(GalleryId::Library, &ids[1]).is_some());
+  app.dispatch(Action::ConfirmDelete);
+  app.dispatch(Action::DeleteMedia);
+  let frame = minimum_frame(&mut app);
+  assert!(app.workspace.item(GalleryId::Library, &ids[1]).is_none());
+  assert!(app.workspace.item(GalleryId::Library, &ids[0]).is_some());
+  assert!(app.maybe_overlay.is_none());
+  assert_eq!(frame.access.focus, to_access_id(app.controls.id(&open).unwrap()));
+}
+
+#[test]
+fn library_paging_places_keyboard_focus_on_the_new_page() {
+  let mut app = App::new(Workspace::mock(), Page::Library).unwrap();
+  minimum_frame(&mut app);
+  let next = app
+    .controls
+    .buttons
+    .iter()
+    .find(|control| matches!(control.action, Action::GalleryOffset(GalleryId::Library, offset) if offset > 0))
+    .unwrap();
+  app.focus.request_focus(next.id);
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+  let frame = minimum_frame(&mut app);
+  let id = from_access_id(frame.access.focus);
+  assert!(matches!(app.controls.action(id), Some(Action::OpenMedia(GalleryId::Library, _))));
+}
+
+#[test]
+fn a_live_catalog_and_signed_in_title_fit_with_a_full_toolbar_at_minimum_size() {
+  let user =
+    SessionUser { username: "artist".into(), display_name: "Sample desktop artist".into(), ..SessionUser::default() };
+  let model_name = "Detailed image model with a long name";
+  let model = ModelInfo {
+    id: DEFAULT_IMAGE_MODEL.into(),
+    name: model_name.into(),
+    prompt_supported: true,
+    aspect_ratios: vec!["square".into(), "wide_sixteen_by_nine".into()],
+    resolutions: vec!["one_k".into(), "two_k".into()],
+    batch_sizes: vec![1, 2],
+    ..ModelInfo::default()
+  };
+  let workspace = Workspace::from_events([
+    Event::Session(Some(user)),
+    Event::Credits(158),
+    Event::Models(Modality::Image, Ok(vec![model])),
+  ]);
+  let mut app = App::new(workspace, Page::Create(Media::Image)).unwrap();
+  let frame = minimum_frame(&mut app);
+  assert!(find_node(&frame, Role::ComboBox, &format!("{model_name}, Model")).supports_action(AccessAction::Expand));
+  assert!(find_node(&frame, Role::Button, "Sample desktop artist").supports_action(AccessAction::Click));
+  assert!(frame.access.nodes.iter().any(|(_, node)| node.label() == Some("158 credits")));
+  for region in app.controls.hit.to_flat_entries() {
+    let bounds = region.bounds;
+    assert!(bounds.origin.x.get() + bounds.size.width.get() <= t::WINDOW_MIN_WIDTH);
+    assert!(bounds.origin.y.get() + bounds.size.height.get() <= t::WINDOW_MIN_HEIGHT);
+  }
+}
+
 fn image_app() -> App {
-  App::new(Box::new(MockViewModel::new()), Page::Create(Media::Image)).unwrap()
+  App::new(Workspace::mock(), Page::Create(Media::Image)).unwrap()
 }
 
 fn minimum_frame(app: &mut App) -> Frame {

@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod catalog;
 mod diagnostics;
 mod editor;
+mod gallery;
 mod mock;
+mod overlay;
 mod prompt_box;
 mod render;
 mod shell;
@@ -11,6 +14,7 @@ mod theme;
 mod ui;
 mod view_model;
 mod window;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -18,7 +22,7 @@ use anyhow::{Context, Result};
 
 use crate::app::App;
 use crate::diagnostics::Diagnostics;
-use crate::mock::MockViewModel;
+use crate::workspace::Workspace;
 
 fn main() -> ExitCode {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("artcraft_acme=info")).init();
@@ -33,11 +37,11 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
   let diagnostics = Diagnostics::from_env()?;
-  let mut app = App::new(Box::new(MockViewModel::new()), diagnostics.page)?;
-  if diagnostics.screenshot_exit {
+  if diagnostics.screenshot_exit && diagnostics.mock {
+    let mut app = App::new(Workspace::mock(), diagnostics.page)?;
     let path = diagnostics.maybe_screenshot.context("missing screenshot output path")?;
     let frame = app.frame(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT, 1.0)?;
     return diagnostics::write_png(&path, theme::WINDOW_WIDTH as u32, theme::WINDOW_HEIGHT as u32, 1.0, &frame.scene);
   }
-  window::run(app, diagnostics.maybe_screenshot)
+  window::run(diagnostics)
 }
