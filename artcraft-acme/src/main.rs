@@ -48,6 +48,9 @@ fn run() -> Result<()> {
     if let Some(path) = diagnostics.maybe_stage_project {
       app.open_stage_project(path);
     }
+    if diagnostics.stage_camera_preview {
+      app.stage_preview_for_diagnostics();
+    }
     let path = diagnostics.maybe_screenshot.context("missing screenshot output path")?;
     let (width, height) = diagnostics.screenshot_size;
     let scale = diagnostics.screenshot_scale;

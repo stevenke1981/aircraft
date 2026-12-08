@@ -23,6 +23,7 @@ pub(crate) struct Diagnostics {
   pub screenshot_size: (u32, u32),
   pub screenshot_scale: f32,
   pub maybe_stage_project: Option<PathBuf>,
+  pub stage_camera_preview: bool,
   pub maybe_window_spec: Option<WindowSpec>,
 }
 
@@ -86,6 +87,11 @@ impl Diagnostics {
       !stage_window || mock && page == Page::Stage,
       "ARTCRAFT_STAGE_WINDOW requires the Stage in mock mode"
     );
+    let stage_camera_preview = env::var_os("ARTCRAFT_STAGE_CAMERA_VIEW").as_deref() == Some(OsStr::new("1"));
+    ensure!(
+      !stage_camera_preview || mock && page == Page::Stage,
+      "ARTCRAFT_STAGE_CAMERA_VIEW requires the Stage in mock mode"
+    );
     let maybe_window_spec = stage_window.then_some(WindowSpec {
       size: screenshot_size,
       scale: f64::from(screenshot_scale),
@@ -99,6 +105,7 @@ impl Diagnostics {
       screenshot_size,
       screenshot_scale,
       maybe_stage_project,
+      stage_camera_preview,
       maybe_window_spec,
     })
   }

@@ -25,7 +25,7 @@ use crate::prompt_box::{OPTIONS_PER_PAGE, PickerMenu};
 use crate::render::{self, Controls, Draw};
 use crate::server_tools::{self, Tool};
 use crate::shell::{Action, Page, Shell};
-use crate::stage::{Field, Stage, StageAction, StageButton, StageDialog};
+use crate::stage::{NumberField, Stage, StageAction, StageButton, StageDialog};
 use crate::theme as t;
 use crate::ui::Toast;
 use crate::ui::icons::Icons;
@@ -81,7 +81,7 @@ enum Input {
 }
 
 struct StageEdit {
-  field: Field,
+  field: NumberField,
   original: String,
 }
 
@@ -316,7 +316,16 @@ impl App {
   pub fn advance(&mut self, now: Instant) {
     self.workspace.frame(self.page, now);
     let stage_scene = self.stage.scene_generation();
+    let capture_pending = self.stage.capture_pending();
     self.stage.poll();
+    if capture_pending
+      && !self.stage.capture_pending()
+      && self.page == Page::Stage
+      && (self.focus.focused().and_then(|id| self.controls.action(id)) == Some(&Action::Stage(StageAction::CancelCapture))
+        || self.maybe_focus_request == Some(Action::Stage(StageAction::CancelCapture)))
+    {
+      self.maybe_focus_request = Some(Action::Stage(self.stage.capture_focus()));
+    }
     if stage_scene != self.stage.scene_generation() {
       self.maybe_stage_edit = None;
       self.maybe_selecting = None;
@@ -391,7 +400,7 @@ impl App {
     self.maybe_scrubbing = None;
     self.maybe_painting = None;
     self.paint.finish_stroke();
-    if self.local_media.still_working() || self.paint.still_working() || self.stage.project_busy() {
+    if self.local_media.still_working() || self.paint.still_working() || self.stage.project_busy() || self.stage.capture_pending() {
       self.maybe_toast = Some(Toast {
         text: "Finishing local work before closing…".into(),
         error: false,
@@ -400,11 +409,19 @@ impl App {
   }
 
   pub fn can_close(&self) -> bool {
-    self.closing && !self.local_media.still_working() && !self.paint.still_working() && !self.stage.project_busy()
+    self.closing
+      && !self.local_media.still_working()
+      && !self.paint.still_working()
+      && !self.stage.project_busy()
+      && !self.stage.capture_pending()
   }
 
   pub fn open_stage_project(&mut self, path: PathBuf) {
     self.stage.open_project(path);
+  }
+
+  pub fn stage_preview_for_diagnostics(&mut self) {
+    self.stage.preview_for_diagnostics();
   }
 
   pub fn stage_project_name(&self) -> Option<&str> {
@@ -418,6 +435,18 @@ impl App {
       },
       StageDialog::OpenProject => self.stage.open_project(path),
       StageDialog::SaveProject => self.stage.save_project(path),
+      StageDialog::CapturePng => {
+        self.stage.capture_png(path);
+        let action = if self.stage.capture_pending() { StageAction::CancelCapture } else { self.stage.capture_focus() };
+        self.maybe_focus_request = Some(Action::Stage(action));
+      },
+    }
+  }
+
+  pub fn stage_dialog_cancelled(&mut self, dialog: StageDialog) {
+    if dialog == StageDialog::CapturePng {
+      self.stage.capture_dialog_cancelled();
+      self.maybe_focus_request = Some(Action::Stage(self.stage.capture_focus()));
     }
   }
 
@@ -519,6 +548,12 @@ impl App {
     }
     if pressed {
       let maybe_hit = self.controls.hit.hit_test(point).map(|hit| hit.id);
+      if matches!(
+        maybe_hit.and_then(|id| self.controls.action(id)),
+        Some(Action::Stage(StageAction::CapturePng | StageAction::RetryCapture))
+      ) && !self.commit_stage_edit() {
+        return None;
+      }
       self.finish_stage_edit_if_leaving(maybe_hit);
       if let Some(id) = maybe_hit {
         if let Some(control) = self.controls.buttons.iter().find(|control| control.id == id)
@@ -1074,6 +1109,9 @@ impl App {
     if self.closing {
       return None;
     }
+    if matches!(action, Action::Stage(StageAction::CapturePng | StageAction::RetryCapture)) && !self.commit_stage_edit() {
+      return None;
+    }
     if !matches!(action, Action::TogglePicker(_) | Action::Choose(_, _) | Action::PickerOffset(_)) {
       self.maybe_picker = None;
     }
@@ -1163,6 +1201,9 @@ impl App {
         },
         StageAction::SaveProject if !self.stage.project_busy() => {
           return Some(Effect::StageDialog(StageDialog::SaveProject));
+        },
+        StageAction::CapturePng | StageAction::RetryCapture if self.stage.can_capture() => {
+          return Some(Effect::StageDialog(StageDialog::CapturePng));
         },
         StageAction::RetryAsset(id) => {
           self.stage.activate(StageAction::RetryAsset(id.clone()));

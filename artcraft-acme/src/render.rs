@@ -16,7 +16,7 @@ use crate::editor::secret::SecretEditor;
 use crate::local_media::LocalAction;
 use crate::paint::PaintAction;
 use crate::shell::{Action, Page};
-use crate::stage::{Field, StageAction};
+use crate::stage::{CAMERA_PREVIEW_LABEL, NumberField, StageAction};
 use crate::theme as t;
 use crate::ui::Node;
 use crate::ui::icons::Icons;
@@ -34,6 +34,7 @@ pub(crate) struct Controls {
   maybe_stage_outliner: Option<NodeId>,
   maybe_stage_objects: Option<NodeId>,
   maybe_stage_inspector: Option<NodeId>,
+  maybe_camera_inspector: Option<NodeId>,
 }
 
 pub(crate) struct Control {
@@ -49,7 +50,7 @@ pub(crate) struct Draw<'a> {
   pub editor: &'a mut PromptEditor,
   pub username: &'a mut PromptEditor,
   pub password: &'a mut SecretEditor,
-  pub maybe_stage_editor: Option<(Field, &'a mut PromptEditor)>,
+  pub maybe_stage_editor: Option<(NumberField, &'a mut PromptEditor)>,
   pub icons: &'a Icons,
   pub scale: f32,
   pub maybe_hover: Option<NodeId>,
@@ -113,6 +114,10 @@ impl Controls {
         },
         WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "stage-inspector") => {
           self.maybe_stage_inspector = Some(layout.id);
+          None
+        },
+        WidgetNode::Column(column) if column.key.as_ref().is_some_and(|key| key.as_str() == "stage-camera-inspector") => {
+          self.maybe_camera_inspector = Some(layout.id);
           None
         },
         WidgetNode::Row(row) if row.key.as_ref().is_some_and(|key| key.as_str() == "stage-title") => {
@@ -371,6 +376,10 @@ pub(crate) fn accessibility(
       access.set_role(Role::Group);
       access.set_label("Inspector");
     }
+    if Some(*id) == controls.maybe_camera_inspector.map(to_access_id) {
+      access.set_role(Role::Group);
+      access.set_label("Render camera settings");
+    }
     if matches!(access.role(), Role::Label | Role::Heading)
       && access.label().is_none()
       && let Some(value) = access.value().map(str::to_owned)
@@ -396,11 +405,17 @@ pub(crate) fn accessibility(
       },
       Some(Action::Stage(StageAction::Viewport)) => {
         access.set_role(Role::Canvas);
-        access.set_label("3D viewport");
+        if access.label().is_none() {
+          access.set_label("3D viewport");
+        }
         access.remove_action(AccessAction::Click);
-        access.set_description(concat!(
-          "Arrow keys orbit. Shift and arrow keys pan. Plus and minus zoom. F frames the selected object. ",
-          "Q selects, W moves, E rotates and R scales. X, Y or Z chooses an axis. Brackets nudge the selection."
+        access.set_description(format!(
+          "{} Q selects, W moves, E rotates and R scales. X, Y or Z chooses an axis. Brackets nudge the selection.",
+          if access.label() == Some(CAMERA_PREVIEW_LABEL) {
+            "Toggle View through camera to return to orbit navigation."
+          } else {
+            "Arrow keys orbit. Shift and arrow keys pan. Plus and minus zoom. F frames the selected object."
+          },
         ));
       },
       Some(Action::Stage(StageAction::Select(_))) => {

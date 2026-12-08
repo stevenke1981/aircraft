@@ -1,14 +1,16 @@
 //! Stage viewport, scene controls, Outliner, and numeric inspector.
 
-use acme_core::{ImageFit, Rgba8Image};
+use acme_core::{ImageFit, Rect, Rgba8Image};
 use acme_layout::Length;
 use acme_style::{FontWeight, Styled, TextAlign};
 use acme_ui::painter_bridge::theme_color;
 use acme_ui::{Button, ContainerBuilder, LabelWrap, LivePoliteness, canvas, column, label_builder, row, text_input};
-use artcraft_stage::viewport::{Axis, Space};
-use artcraft_stage::{PrimitiveKind, StageTool};
+use artcraft_stage::viewport::{Axis, Space, ViewportRect};
+use artcraft_stage::{PrimitiveKind, StageCamera, StageTool};
+use glam::Vec2;
 
-use super::{Field, FieldGroup, StageAction};
+use super::capture::{CaptureStatus, UPLOAD_UNAVAILABLE};
+use super::{CAMERA_PREVIEW_LABEL, CameraField, Field, FieldGroup, NumberField, StageAction};
 use crate::shell::{Action, Page};
 use crate::theme as t;
 use crate::ui::{self, Node};
@@ -34,6 +36,16 @@ pub(super) struct Panel<'a> {
   pub maybe_project_name: Option<&'a str>,
   pub project_busy: bool,
   pub asset_capacity: usize,
+  pub camera: CameraPanel<'a>,
+}
+
+pub(super) struct CameraPanel<'a> {
+  pub maybe_camera: Option<&'a StageCamera>,
+  pub inspector: bool,
+  pub preview: bool,
+  pub can_capture: bool,
+  pub can_retry: bool,
+  pub output: CaptureStatus,
 }
 
 pub(super) struct ObjectRow<'a> {
@@ -60,7 +72,7 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
   let heading_height = line_height(heading_size).max(t::CONTROL_H);
   let toolbar_height = t::NAV_COMPACT_HEIGHT + 2.0 * (t::XS + t::LINE_W);
   let work_height =
-    (height - heading_height - toolbar_height - t::NAV_HEIGHT - 5.0 * t::SM).max(t::GALLERY_MIN_HEIGHT);
+    (height - heading_height - toolbar_height - 2.0 * t::NAV_HEIGHT - 6.0 * t::SM).max(t::GALLERY_MIN_HEIGHT);
   let side_width = t::LIGHTBOX_INFO_WIDTH;
   let viewport_width = width - side_width - t::MD;
   let selected = panel.nodes.iter().find(|node| node.selected);
@@ -71,6 +83,17 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
   let compact_outliner = count > 1 && work_height < sidebar_height(1, count) + status_height;
   let columns = if compact_outliner { 2 } else { 1 };
   let compact_inspector = work_height < sidebar_height(columns, count) + status_height;
+  let sidebar = if panel.camera.inspector {
+    camera_inspector(&panel.camera, side_width)
+  } else {
+    column()
+      .key("stage-sidebar")
+      .w(Length::px(side_width))
+      .gap(t::XS)
+      .child(outliner(&panel, selected, side_width, compact_outliner))
+      .child(inspector(&panel, selected, side_width, compact_inspector))
+      .build()
+  };
 
   column()
     .key("stage-workspace")
@@ -80,6 +103,7 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
     .gap(t::SM)
     .child(header(width, heading_size, heading_height))
     .child(project_controls(&panel, width))
+    .child(render_controls(&panel.camera, width))
     .child(toolbar(&panel, width, toolbar_height, selected))
     .child(
       row()
@@ -88,16 +112,52 @@ pub(super) fn view(panel: Panel<'_>, width: f32, height: f32) -> Node {
         .items_start()
         .gap(t::MD)
         .child(viewport(&panel, viewport_width, work_height))
-        .child(
-          column()
-            .key("stage-sidebar")
-            .w(Length::px(side_width))
-            .gap(t::XS)
-            .child(outliner(&panel, selected, side_width, compact_outliner))
-            .child(inspector(&panel, selected, side_width, compact_inspector)),
-        ),
+        .child(sidebar),
     )
     .build()
+}
+
+fn render_controls(panel: &CameraPanel<'_>, width: f32) -> Node {
+  let camera_label = if panel.maybe_camera.is_some() { "Render camera" } else { "Add render camera" };
+  let camera_width = if panel.maybe_camera.is_some() { 132.0 } else { 146.0 };
+  let mut controls = row()
+    .key("stage-render-controls")
+    .size(width, t::NAV_HEIGHT)
+    .items_center()
+    .gap(t::XS)
+    .child(
+      toggle("stage-camera-settings", camera_label, camera_width, panel.inspector)
+        .on_click(Action::Stage(StageAction::CameraSettings)),
+    )
+    .child(
+      toggle("stage-camera-view", "View through camera", 172.0, panel.preview)
+        .disabled(panel.maybe_camera.is_none())
+        .on_click(Action::Stage(StageAction::ToggleCameraView)),
+    )
+    .child(action("stage-save-png", "Save PNG", 88.0, StageAction::CapturePng, panel.can_capture));
+  if panel.output.busy {
+    controls = controls.child(action(
+      "stage-capture-cancel",
+      if panel.output.cancelling { "Cancelling…" } else { "Cancel capture" },
+      116.0,
+      StageAction::CancelCapture,
+      true,
+    ));
+  } else if panel.can_retry && panel.can_capture {
+    controls = controls.child(action("stage-capture-retry", "Retry capture", 116.0, StageAction::RetryCapture, true));
+  }
+  controls = if panel.output.upload_available {
+    controls.child(action(
+      "stage-capture-upload",
+      "Upload to Library",
+      134.0,
+      StageAction::UploadCapture,
+      panel.output.can_upload,
+    ))
+  } else {
+    controls.child(label_builder(UPLOAD_UNAVAILABLE).font_size(t::STAGE_HINT_SIZE).color(t::MUTED).build())
+  };
+  controls.build()
 }
 
 fn project_controls(panel: &Panel<'_>, width: f32) -> Node {
@@ -209,7 +269,7 @@ fn toolbar(panel: &Panel<'_>, width: f32, height: f32, selected: Option<&ObjectR
   let local = panel.space == Space::Local;
   let space = if local { "Local" } else { "World" };
   let snap = if panel.snap { "Snap on" } else { "Snap off" };
-  let can_frame = selected.is_some_and(|node| node.visible && node.supported);
+  let can_frame = !panel.camera.preview && selected.is_some_and(|node| node.visible && node.supported);
   row()
     .key("stage-toolbar")
     .size(width, height)
@@ -246,16 +306,43 @@ fn viewport(panel: &Panel<'_>, width: f32, height: f32) -> Node {
   let inner = width - 2.0 * t::LINE_W;
   let surface_height = height - viewport_footer_height() - 2.0 * t::LINE_W;
   let image = panel.image.clone();
+  let aspect = panel.camera.maybe_camera.filter(|_| panel.camera.preview).map(|camera| camera.output().aspect());
+  let label = if aspect.is_some() { CAMERA_PREVIEW_LABEL } else { "3D viewport" };
   let surface = canvas()
     .key("stage-viewport")
     .size(inner, surface_height)
-    .accessible_label("3D viewport")
+    .accessible_label(label)
     .on_click(Action::Stage(StageAction::Viewport))
     .paint(move |painter, rect, _| {
+      let maybe_frame = aspect.map(|aspect| {
+        let viewport = ViewportRect {
+          origin: Vec2::new(rect.origin.x.get(), rect.origin.y.get()),
+          size: Vec2::new(rect.size.width.get(), rect.size.height.get()),
+          scale: 1.0,
+        };
+        let frame = viewport.fit_aspect(aspect);
+        painter.fill_rect(rect, theme_color(t::STAGE_LETTERBOX));
+        frame
+      });
+      let image_rect = maybe_frame.map_or(rect, |frame| Rect::new(frame.origin.x, frame.origin.y, frame.size.x, frame.size.y));
       if let Some(image) = &image {
-        painter.image_fit(rect, image.clone(), ImageFit::Fill);
+        painter.image_fit(image_rect, image.clone(), ImageFit::Fill);
       } else {
-        painter.fill_rect(rect, theme_color(t::STAGE_BACKGROUND));
+        painter.fill_rect(image_rect, theme_color(t::STAGE_BACKGROUND));
+      }
+      if let Some(frame) = maybe_frame {
+        let Vec2 { x, y } = frame.origin;
+        let Vec2 { x: width, y: height } = frame.size;
+        let line = t::LINE_W.min(width).min(height);
+        let ink = theme_color(t::STAGE_FRAMING_GUIDE);
+        for edge in [
+          Rect::new(x, y, width, line),
+          Rect::new(x, y + height - line, width, line),
+          Rect::new(x, y, line, height),
+          Rect::new(x + width - line, y, line, height),
+        ] {
+          painter.fill_rect(edge, ink);
+        }
       }
     })
     .build();
@@ -276,18 +363,29 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
   let text = if panel.render_error {
     panel.render_state.unwrap_or("The viewport could not start.")
   } else {
-    let fallback = if panel.image.is_some() {
+    let fallback = if panel.camera.preview {
+      "Toggle View through camera to orbit."
+    } else if panel.image.is_some() {
       "Right-drag orbit · Middle-drag pan · Wheel zoom"
     } else {
       "Preparing the 3D viewport…"
     };
     let capacity =
       (panel.asset_capacity != 0).then_some("Some models could not be drawn. Select a placeholder for details.");
-    panel.notice.or(capacity).or(panel.render_state).unwrap_or(fallback)
+    let output = (!panel.camera.output.message.is_empty()).then_some(panel.camera.output.message.as_str());
+    if panel.camera.output.busy {
+      output.or(panel.notice)
+    } else {
+      panel.notice.or(output)
+    }
+    .or(capacity)
+    .or(panel.render_state)
+    .unwrap_or(fallback)
   };
   let retry_width = if panel.render_error { t::GALLERY_ACTION_W + t::XS } else { 0.0 };
-  let ink = if panel.render_error { t::BAD } else { t::MUTED };
-  let live = if panel.render_error { LivePoliteness::Assertive } else { LivePoliteness::Polite };
+  let failed = panel.render_error || (panel.notice.is_none() && panel.camera.output.failed);
+  let ink = if failed { t::BAD } else { t::MUTED };
+  let live = if failed { LivePoliteness::Assertive } else { LivePoliteness::Polite };
   bar = bar.child(
     label_builder(text)
       .w(Length::px(width - 2.0 * t::SM - retry_width))
@@ -301,7 +399,9 @@ fn viewport_footer(panel: &Panel<'_>, width: f32) -> Node {
   if panel.render_error {
     bar = bar.child(action("stage-retry", "Retry viewport", t::GALLERY_ACTION_W, StageAction::RetryViewport, true));
   }
-  let (hint, ink) = if panel.tool == StageTool::Scale && panel.space == Space::World {
+  let (hint, ink) = if panel.camera.preview {
+    ("Q Select · W Move · E Rotate · R Scale", t::MUTED)
+  } else if panel.tool == StageTool::Scale && panel.space == Space::World {
     ("World scale uses local axis weights.", t::ACCENT_INK)
   } else {
     ("Q Select · W Move · E Rotate · R Scale · F Frame", t::MUTED)
@@ -500,7 +600,7 @@ fn inspector(panel: &Panel<'_>, selected: Option<&ObjectRow<'_>>, width: f32, co
         .w(Length::px(field_width))
         .h(Length::px(t::CONTROL_H))
         .disabled(!panel.can_edit);
-      fields = fields.child(field.on_change(Action::Stage(StageAction::Edit(Field { group, axis }))));
+      fields = fields.child(field.on_change(Action::Stage(StageAction::Edit(NumberField::Object(Field { group, axis })))));
     }
     inspector = if compact {
       inspector.child(fields)
@@ -531,6 +631,84 @@ fn inspector(panel: &Panel<'_>, selected: Option<&ObjectRow<'_>>, width: f32, co
         .child(action("stage-delete", "Delete", button_width, StageAction::Delete, enabled && !locked)),
     )
     .build()
+}
+
+fn camera_inspector(panel: &CameraPanel<'_>, width: f32) -> Node {
+  let inner = card_inner(width);
+  let mut inspector = card("stage-camera-inspector", width).child(ui::hud("Render camera", t::INK));
+  let Some(camera) = panel.maybe_camera else {
+    return inspector
+      .child(label_builder("Add a render camera to frame a PNG.").font_size(t::STAGE_HINT_SIZE).color(t::MUTED).build())
+      .build();
+  };
+  let field_width = (inner - 2.0 * t::XS) / 3.0;
+  for (rotation, caption, unit) in [(false, "Position (m)", "metres"), (true, "Rotation (°)", "degrees")] {
+    let slug = if rotation { "rotation" } else { "position" };
+    let mut fields = row().key(format!("stage-camera-{slug}")).gap(t::XS);
+    for ((axis, axis_label), ink) in AXES.into_iter().zip([t::STAGE_AXIS_X, t::STAGE_AXIS_Y, t::STAGE_AXIS_Z]) {
+      let field = if rotation { CameraField::Rotation(axis) } else { CameraField::Position(axis) };
+      fields = fields.child(
+        column()
+          .key(format!("stage-camera-{slug}/{axis_label}"))
+          .gap(t::XS)
+          .child(ui::hud(axis_label, ink))
+          .child(camera_input(
+            camera,
+            field,
+            format!("stage-camera-value/{slug}/{axis_label}"),
+            format!("Camera {} {axis_label} ({unit})", if rotation { "rotation" } else { "position" }),
+            field_width,
+          )),
+      );
+    }
+    inspector = inspector.child(ui::hud(caption, t::MUTED)).child(fields);
+  }
+  let resolution_width = (inner - t::XS) * 0.5;
+  inspector
+    .child(
+      row()
+        .key("stage-camera-lens")
+        .items_center()
+        .gap(t::XS)
+        .child(label_builder("Focal length (mm)").w(Length::px(inner - field_width - t::XS)).font_size(t::STAGE_HINT_SIZE).color(t::INK).build())
+        .child(camera_input(camera, CameraField::FocalLength, "stage-focal-length", "Focal length (mm)".into(), field_width)),
+    )
+    .child(
+      row()
+        .key("stage-camera-output-size")
+        .gap(t::XS)
+        .child(
+          column()
+            .key("stage-camera-output-width")
+            .gap(t::XS)
+            .child(ui::hud("Width (px)", t::MUTED))
+            .child(camera_input(camera, CameraField::Width, "stage-output-width", "Output width (pixels)".into(), resolution_width)),
+        )
+        .child(
+          column()
+            .key("stage-camera-output-height")
+            .gap(t::XS)
+            .child(ui::hud("Height (px)", t::MUTED))
+            .child(camera_input(camera, CameraField::Height, "stage-output-height", "Output height (pixels)".into(), resolution_width)),
+        ),
+    )
+    .child(
+      label_builder(format!("Output aspect {:.3}:1", camera.output().aspect()))
+        .font_size(t::STAGE_HINT_SIZE)
+        .color(t::MUTED)
+        .live(LivePoliteness::Polite)
+        .build(),
+    )
+    .build()
+}
+
+fn camera_input(camera: &StageCamera, field: CameraField, key: impl Into<String>, label: String, width: f32) -> Node {
+  text_input(key.into())
+    .label(label)
+    .value(field.display(camera))
+    .w(Length::px(width))
+    .h(Length::px(t::CONTROL_H))
+    .on_change(Action::Stage(StageAction::Edit(NumberField::Camera(field))))
 }
 
 fn object_title(object: &ObjectRow<'_>) -> String {

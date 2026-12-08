@@ -136,12 +136,19 @@ impl Assets {
   }
 
   pub fn model(&self, id: &str) -> Option<(u64, &DecodedAsset)> {
+    self.cached_model(id).map(|cached| (cached.key, cached.data.as_ref()))
+  }
+
+  pub fn snapshot_model(&self, id: &str) -> Option<(u64, Arc<DecodedAsset>)> {
+    self.cached_model(id).map(|cached| (cached.key, Arc::clone(&cached.data)))
+  }
+
+  fn cached_model(&self, id: &str) -> Option<&Cached> {
     let binding = self
       .bindings
       .get(id)
       .filter(|binding| matches!(binding.state, LoadState::Ready))?;
-    let entry = self.cache.get(&binding.source)?;
-    Some((entry.key, &entry.data))
+    self.cache.get(&binding.source)
   }
 
   pub fn model_for_render(&mut self, id: &str) -> Option<(u64, Arc<DecodedAsset>)> {

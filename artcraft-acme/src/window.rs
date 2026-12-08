@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use accesskit::Affine;
 use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessWindowEvent};
-use acme_core::{CursorHint, Logical, Point};
+use acme_core::{CursorHint, Logical, Point, Scene};
 use acme_render_wgpu::{Renderer, SurfaceAction};
 use anyhow::{Context, Result, bail};
 use artcraft_core::repaint::Repaint;
@@ -83,7 +84,7 @@ struct Host {
   proxy: EventLoopProxy<HostEvent>,
   maybe_window: Option<LiveWindow>,
   maybe_window_spec: Option<WindowSpec>,
-  maybe_screenshot: Option<PathBuf>,
+  screenshot: Screenshot,
   maybe_access_dump: Option<PathBuf>,
   screenshot_exit: bool,
   maybe_failure: Option<anyhow::Error>,
@@ -95,12 +96,19 @@ enum HostEvent {
   Accessibility(AccessEvent),
   Repaint,
   RepaintAt(Instant),
+  ScreenshotFinished(Result<()>),
+}
+
+struct Screenshot {
+  maybe_path: Option<PathBuf>,
+  pending: bool,
 }
 
 struct ProxyRepaint(EventLoopProxy<HostEvent>);
 
 struct LiveWindow {
   access: Adapter,
+  proxy: EventLoopProxy<HostEvent>,
   window: Arc<Window>,
   renderer: Renderer,
   pointer: Point<Logical>,
@@ -123,12 +131,15 @@ pub(crate) fn run(diagnostics: Diagnostics) -> Result<()> {
   if let Some(path) = diagnostics.maybe_stage_project {
     app.open_stage_project(path);
   }
+  if diagnostics.stage_camera_preview {
+    app.stage_preview_for_diagnostics();
+  }
   let mut host = Host {
     app,
     proxy,
     maybe_window: None,
     maybe_window_spec: diagnostics.maybe_window_spec,
-    maybe_screenshot: diagnostics.maybe_screenshot,
+    screenshot: Screenshot { maybe_path: diagnostics.maybe_screenshot, pending: false },
     maybe_access_dump: diagnostics.maybe_access_dump,
     screenshot_exit: diagnostics.screenshot_exit,
     maybe_failure: None,
@@ -179,12 +190,12 @@ impl ApplicationHandler<HostEvent> for Host {
     match live.event(
       &mut self.app,
       event,
-      &mut self.maybe_screenshot,
+      &mut self.screenshot,
       &mut self.maybe_access_dump,
     ) {
       Ok(()) if redraw => {
         self.maybe_update_at = self.app.deadline(Instant::now());
-        if self.screenshot_exit && self.maybe_screenshot.is_none() && self.maybe_access_dump.is_none() {
+        if self.screenshot_complete() {
           event_loop.exit();
         }
       },
@@ -196,7 +207,7 @@ impl ApplicationHandler<HostEvent> for Host {
     }
   }
 
-  fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: HostEvent) {
+  fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
     let event = match event {
       HostEvent::Accessibility(event) => event,
       HostEvent::Repaint => {
@@ -205,6 +216,16 @@ impl ApplicationHandler<HostEvent> for Host {
       },
       HostEvent::RepaintAt(at) => {
         self.maybe_repaint_at = Some(self.maybe_repaint_at.map_or(at, |queued| queued.min(at)));
+        return;
+      },
+      HostEvent::ScreenshotFinished(result) => {
+        self.screenshot.pending = false;
+        if let Err(error) = result {
+          self.maybe_failure = Some(error);
+          event_loop.exit();
+        } else if self.screenshot_complete() {
+          event_loop.exit();
+        }
         return;
       },
     };
@@ -236,7 +257,7 @@ impl ApplicationHandler<HostEvent> for Host {
     if needs_update || needs_repaint {
       self.wake();
     }
-    if self.app.can_close() {
+    if self.app.can_close() && !self.screenshot.pending {
       event_loop.exit();
       return;
     }
@@ -246,6 +267,10 @@ impl ApplicationHandler<HostEvent> for Host {
 }
 
 impl Host {
+  fn screenshot_complete(&self) -> bool {
+    self.screenshot_exit && self.screenshot.maybe_path.is_none() && !self.screenshot.pending && self.maybe_access_dump.is_none()
+  }
+
   fn wake(&mut self) {
     if let Some(live) = &self.maybe_window
       && live.window.is_minimized() != Some(true)
@@ -299,7 +324,7 @@ impl LiveWindow {
       ));
     }
     let window = Arc::new(event_loop.create_window(attributes).context("open ArtCraft window")?);
-    let access = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
+    let access = Adapter::with_event_loop_proxy(event_loop, &window, proxy.clone());
     let size = window.inner_size();
     let maybe_scale = maybe_spec.map(|spec| spec.scale);
     let scale = maybe_scale.unwrap_or_else(|| window.scale_factor());
@@ -317,6 +342,7 @@ impl LiveWindow {
     }
     Ok(Self {
       access,
+      proxy,
       window,
       renderer,
       pointer: Point::new(0.0, 0.0),
@@ -332,7 +358,7 @@ impl LiveWindow {
     &mut self,
     app: &mut App,
     event: WindowEvent,
-    screenshot: &mut Option<PathBuf>,
+    screenshot: &mut Screenshot,
     access_dump: &mut Option<PathBuf>,
   ) -> Result<()> {
     let maybe_effect = match event {
@@ -439,7 +465,7 @@ impl LiveWindow {
   fn redraw(
     &mut self,
     app: &mut App,
-    screenshot: &mut Option<PathBuf>,
+    screenshot: &mut Screenshot,
     access_dump: &mut Option<PathBuf>,
   ) -> Result<()> {
     let size = self.window.inner_size();
@@ -476,9 +502,10 @@ impl LiveWindow {
           );
         }
         app.frame_presented();
-        if (screenshot.is_some() || access_dump.is_some()) && app.screenshot_ready()? {
-          if let Some(path) = screenshot.take() {
-            diagnostics::write_png(&path, size.width, size.height, scale as f32, &frame.scene)?;
+        if (screenshot.maybe_path.is_some() || access_dump.is_some()) && app.screenshot_ready()? {
+          if let Some(path) = screenshot.maybe_path.take() {
+            self.start_screenshot(path, size.width, size.height, scale as f32, frame.scene)?;
+            screenshot.pending = true;
           }
           if let Some(path) = access_dump.take() {
             diagnostics::write_access(&path, &frame.access, scale as f32)?;
@@ -497,6 +524,18 @@ impl LiveWindow {
       SurfaceAction::Exit => bail!("AcmeUI renderer stopped presenting the ArtCraft window"),
     }
     self.access.update_if_active(|| frame.access);
+    Ok(())
+  }
+
+  fn start_screenshot(&self, path: PathBuf, width: u32, height: u32, scale: f32, scene: Scene) -> Result<()> {
+    let proxy = self.proxy.clone();
+    thread::Builder::new()
+      .name("artcraft-diagnostic-png".into())
+      .spawn(move || {
+        let result = diagnostics::write_png(&path, width, height, scale, &scene);
+        let _ = proxy.send_event(HostEvent::ScreenshotFinished(result));
+      })
+      .context("start the diagnostic PNG worker")?;
     Ok(())
   }
 
@@ -602,9 +641,12 @@ impl LiveWindow {
             .add_filter("Stage project", &["json"])
             .set_file_name(app.stage_project_name().unwrap_or("Untitled.stage.json"))
             .save_file(),
+          StageDialog::CapturePng => dialog.add_filter("PNG image", &["png"]).set_file_name("Stage.png").save_file(),
         };
         if let Some(path) = path {
           app.stage_dialog_result(action, path);
+        } else {
+          app.stage_dialog_cancelled(action);
         }
       },
     }

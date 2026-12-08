@@ -6,7 +6,7 @@ use artcraft_core::backend::{Event, Modality};
 use artcraft_core::models::{DEFAULT_IMAGE_MODEL, ModelInfo};
 use artcraft_stage::viewport::Axis;
 
-use crate::stage::FieldGroup;
+use crate::stage::{CameraField, Field, FieldGroup};
 use crate::view_model::Media;
 
 #[test]
@@ -52,14 +52,65 @@ fn stage_asset_retry_keeps_keyboard_focus_in_the_outliner() {
 }
 
 #[test]
+fn render_camera_fields_and_cancelled_capture_retry_are_accessible() {
+  let mut app = App::new(Workspace::mock(), Page::Stage).unwrap();
+  minimum_frame(&mut app);
+  let settings = Action::Stage(StageAction::CameraSettings);
+  app.focus_action(&settings).unwrap();
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+  app.dispatch(Action::Stage(StageAction::ToggleCameraView));
+  let frame = minimum_frame(&mut app);
+  assert!(find_node(&frame, Role::Canvas, crate::stage::CAMERA_PREVIEW_LABEL)
+    .description()
+    .is_some_and(|description| description.contains("Toggle View through camera")));
+  let width = Action::Stage(StageAction::Edit(NumberField::Camera(CameraField::Width)));
+  let width_id = to_access_id(app.controls.id(&width).unwrap());
+  assert!(find_node(&frame, Role::TextInput, "Output width (pixels)").supports_action(AccessAction::SetValue));
+  assert!(find_node(&frame, Role::TextInput, "Camera rotation Z (degrees)").supports_action(AccessAction::Focus));
+  assert!(find_node(&frame, Role::TextInput, "Output height (pixels)").bounds().unwrap().y1
+    <= f64::from(t::WINDOW_MIN_HEIGHT - t::SM));
+
+  let initial = app.stage.field_value(NumberField::Camera(CameraField::Width)).unwrap();
+  app.access_action(ActionRequest { action: AccessAction::Focus, target: width_id, data: None });
+  app.ime_commit("4097");
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+  assert_eq!(app.stage.field_value(NumberField::Camera(CameraField::Width)).unwrap(), initial);
+  let frame = minimum_frame(&mut app);
+  assert!(frame.access.nodes.iter().any(|(_, node)| node.label().is_some_and(|label| label.contains("4096"))));
+
+  app.key(Key::Named(NamedKey::Escape), None, ModifiersState::empty(), false);
+  app.access_action(ActionRequest { action: AccessAction::Focus, target: width_id, data: None });
+  app.ime_commit("731");
+  app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false);
+  minimum_frame(&mut app);
+  assert_ne!(app.stage.field_value(NumberField::Camera(CameraField::Width)).unwrap(), initial);
+
+  let save = Action::Stage(StageAction::CapturePng);
+  app.focus_action(&save).unwrap();
+  assert_eq!(
+    app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false),
+    Some(Effect::StageDialog(StageDialog::CapturePng))
+  );
+  app.stage_dialog_cancelled(StageDialog::CapturePng);
+  let frame = minimum_frame(&mut app);
+  let retry = app.controls.id(&Action::Stage(StageAction::RetryCapture)).unwrap();
+  assert_eq!(frame.access.focus, to_access_id(retry));
+  assert!(frame.access.nodes.iter().any(|(_, node)| node.label().is_some_and(|label| label.contains("PNG save cancelled"))));
+  assert_eq!(
+    app.key(Key::Named(NamedKey::Enter), None, ModifiersState::empty(), false),
+    Some(Effect::StageDialog(StageDialog::CapturePng))
+  );
+}
+
+#[test]
 fn stage_keyboard_edits_outliner_and_history_at_minimum_size() {
   let mut app = App::new(Workspace::mock(), Page::Stage).unwrap();
   let mut frame = app.frame(t::WINDOW_MIN_WIDTH, t::WINDOW_MIN_HEIGHT, 1.5).unwrap();
   let surface = &Action::Stage(StageAction::Viewport);
-  let field = Action::Stage(StageAction::Edit(Field {
+  let field = Action::Stage(StageAction::Edit(NumberField::Object(Field {
     group: FieldGroup::Position,
     axis: Axis::X,
-  }));
+  })));
   let shortcut = if cfg!(target_os = "macos") {
     ModifiersState::SUPER
   } else {

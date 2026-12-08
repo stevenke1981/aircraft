@@ -2,7 +2,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Instant;
 
-use artcraft_stage::viewport::OrbitCamera;
+use artcraft_stage::viewport::Projection;
 
 use super::gpu::{Pixels, RenderInput, Renderer};
 
@@ -18,7 +18,7 @@ pub(super) struct Job {
 
 #[derive(Clone, Copy)]
 pub(super) struct Stamp {
-  pub camera: OrbitCamera,
+  pub projection: Projection,
   pub revision: u64,
   pub scene: u64,
   pub sent: Instant,

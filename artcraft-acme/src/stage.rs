@@ -1,12 +1,18 @@
 //! The Stage editing session and its native viewport.
 
 mod assets;
+mod camera;
+mod capture;
+mod capture_worker;
 mod gpu;
 mod project_io;
 mod view;
 mod worker;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acme_core::{ImageKey, Logical, Point, Rect, Rgba8Image};
@@ -14,16 +20,18 @@ use acme_theme::ThemeColor;
 use artcraft_stage::asset::DecodedAsset;
 use artcraft_stage::viewport::{
   Axis, Gizmo, GizmoDrag, OrbitCamera, Pose, Projection, Ray, Space, ViewportRect, primitive_half_extent,
-  transform_along_axis, world_pose,
+  render_camera_projection, transform_along_axis, world_pose,
 };
 use artcraft_stage::{
-  AssetReference, MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument, StageError,
+  AssetReference, CameraOutput, DragPreview, MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument, StageError,
   StageNode, StageTool, Transform, project,
 };
 use glam::{Vec2, Vec3};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use self::assets::{Assets, Status as AssetStatus};
+pub(crate) use self::camera::CameraField;
+use self::capture::Capture;
 use self::gpu::{AssetRenderIssue, OverlayVertex, RenderAsset, RenderInput, RenderObject, ViewportPalette};
 use self::project_io::{Completed as ProjectCompleted, ProjectJob, Task as ProjectTask};
 use self::worker::{Job, Stamp, Worker};
@@ -31,6 +39,7 @@ use crate::theme as t;
 use crate::ui::Node;
 
 const MAX_TEXTURE_EDGE: f32 = 1536.0;
+pub(crate) const CAMERA_PREVIEW_LABEL: &str = "3D viewport · Render camera preview";
 const MAX_EDIT_MAGNITUDE: f64 = 10_000.0;
 const RENDER_POLL: Duration = Duration::from_millis(8);
 const IMAGE_KEY: ImageKey = ImageKey::new(0x0800_0000_0000_0000);
@@ -47,6 +56,9 @@ pub(crate) struct Stage {
   gpu_asset_issues: Vec<AssetRenderIssue>,
   gpu_asset_issue_count: usize,
   camera: OrbitCamera,
+  camera_inspector: bool,
+  camera_view: bool,
+  capture: Capture,
   space: Space,
   snap: bool,
   axis: Axis,
@@ -68,6 +80,12 @@ pub(crate) enum StageAction {
   ImportGlb,
   OpenProject,
   SaveProject,
+  CameraSettings,
+  ToggleCameraView,
+  CapturePng,
+  RetryCapture,
+  CancelCapture,
+  UploadCapture,
   RetryAsset(String),
   Add(PrimitiveKind),
   Select(String),
@@ -81,7 +99,7 @@ pub(crate) enum StageAction {
   ToggleLock,
   ToggleVisibility,
   OutlinerPage(i8),
-  Edit(Field),
+  Edit(NumberField),
   RetryViewport,
 }
 
@@ -90,6 +108,13 @@ pub(crate) enum StageDialog {
   Import,
   OpenProject,
   SaveProject,
+  CapturePng,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NumberField {
+  Object(Field),
+  Camera(CameraField),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,7 +154,12 @@ impl Stage {
     cylinder.transform.scale = [0.92, 1.44, 0.92];
     let mut plane = primitive("plane", "Plane", PrimitiveKind::Plane, [0.0, -0.02, 0.0]);
     plane.transform.scale = [7.5, 1.0, 7.5];
-    let document = StageDocument::from_parts(vec![box_node, sphere, cylinder, plane], vec![], None)?;
+    let render_camera = camera::default_camera("render".into());
+    let document = StageDocument::from_parts(
+      vec![box_node, sphere, cylinder, plane],
+      vec![render_camera],
+      Some("render".into()),
+    )?;
     let mut editor = SceneEditor::new(document);
     editor.set_selection(Some("box".into()))?;
     editor.set_tool(StageTool::Translate);
@@ -146,6 +176,9 @@ impl Stage {
       gpu_asset_issues: Vec::new(),
       gpu_asset_issue_count: 0,
       camera,
+      camera_inspector: false,
+      camera_view: false,
+      capture: Capture::new(),
       space: Space::World,
       snap: true,
       axis: Axis::X,
@@ -215,6 +248,14 @@ impl Stage {
         maybe_project_name: self.project_name(),
         project_busy: self.project_busy(),
         asset_capacity: self.gpu_asset_issue_count,
+        camera: view::CameraPanel {
+          maybe_camera: document.render_camera(),
+          inspector: self.camera_inspector,
+          preview: self.camera_view,
+          can_capture: self.can_capture(),
+          can_retry: self.capture.can_retry(),
+          output: self.capture.status(),
+        },
       },
       width,
       height,
@@ -245,6 +286,11 @@ impl Stage {
 
   pub fn poll(&mut self) {
     self.poll_project();
+    let capture_pending = self.capture.pending();
+    self.capture.poll();
+    if capture_pending && !self.capture.pending() {
+      self.maybe_notice = None;
+    }
     if self.assets.poll(self.editor.session().maybe_selected_node.as_deref()) {
       if self
         .maybe_notice
@@ -303,7 +349,8 @@ impl Stage {
   }
 
   pub fn deadline(&self, now: Instant) -> Option<Instant> {
-    (self.maybe_busy.is_some() || self.project_busy() || self.assets.needs_poll()).then_some(now + RENDER_POLL)
+    (self.maybe_busy.is_some() || self.project_busy() || self.assets.needs_poll() || self.capture.pending())
+      .then_some(now + RENDER_POLL)
   }
 
   pub fn screenshot_ready(&self) -> Result<bool, &str> {
@@ -344,6 +391,8 @@ impl Stage {
         | StageAction::ImportGlb
         | StageAction::OpenProject
         | StageAction::SaveProject
+        | StageAction::CapturePng
+        | StageAction::RetryCapture
     ) {
       return;
     }
@@ -371,6 +420,43 @@ impl Stage {
 
   pub fn project_busy(&self) -> bool {
     self.maybe_project_job.is_some()
+  }
+
+  pub fn capture_pending(&self) -> bool {
+    self.capture.pending()
+  }
+
+  pub fn can_capture(&self) -> bool {
+    !self.project_busy() && !self.capture_pending() && self.editor.document().render_camera().is_some()
+  }
+
+  pub fn capture_focus(&self) -> StageAction {
+    if !self.can_capture() {
+      StageAction::Viewport
+    } else if self.capture.can_retry() {
+      StageAction::RetryCapture
+    } else {
+      StageAction::CapturePng
+    }
+  }
+
+  pub fn capture_png(&mut self, path: PathBuf) {
+    self.maybe_notice = None;
+    match self.capture_input() {
+      Ok(input) => self.capture.start(input, path),
+      Err(error) => self.capture.failed(error),
+    }
+  }
+
+  pub fn capture_dialog_cancelled(&mut self) {
+    self.maybe_notice = None;
+    self.capture.failed("PNG save cancelled. Retry to choose a destination.".into());
+  }
+
+  pub fn preview_for_diagnostics(&mut self) {
+    self.camera_inspector = true;
+    self.camera_view = true;
+    self.invalidate();
   }
 
   pub fn scene_generation(&self) -> u64 {
@@ -402,10 +488,10 @@ impl Stage {
 
   pub fn import_glb(&mut self, path: PathBuf, maybe_drop: Option<Point<Logical>>) -> bool {
     let position = if let Some(drop) = maybe_drop {
-      let Some(rect) = self.maybe_rect.filter(|rect| rect.contains(to_vec(drop))) else {
+      if !self.maybe_rect.is_some_and(|rect| rect.contains(to_vec(drop))) {
         return false;
-      };
-      let Some(projection) = self.displayed_projection(rect) else {
+      }
+      let Some(projection) = self.displayed_projection() else {
         self.maybe_notice = Some("Wait for the viewport to finish drawing before dropping the file.".into());
         return true;
       };
@@ -471,13 +557,22 @@ impl Stage {
     true
   }
 
-  pub fn field_value(&self, field: Field) -> Option<String> {
-    let (node, pose) = self.selected_pose()?;
-    pose.can_transform().then(|| field.display(node.transform))
+  pub fn field_value(&self, field: NumberField) -> Option<String> {
+    match field {
+      NumberField::Object(field) => {
+        let (node, pose) = self.selected_pose()?;
+        pose.can_transform().then(|| field.display(node.transform))
+      },
+      NumberField::Camera(field) => self.editor.document().render_camera().map(|camera| field.display(camera)),
+    }
   }
 
-  pub fn set_number(&mut self, field: Field, text: &str) -> bool {
+  pub fn set_number(&mut self, field: NumberField, text: &str) -> bool {
     self.maybe_notice = None;
+    let field = match field {
+      NumberField::Object(field) => field,
+      NumberField::Camera(field) => return self.set_camera_number(field, text.trim()),
+    };
     let Some((node, pose)) = self.selected_pose() else {
       return false;
     };
@@ -523,18 +618,18 @@ impl Stage {
       }
       return matches_button;
     }
-    let Some(rect) = self.maybe_rect.filter(|rect| rect.contains(point)) else {
+    if !self.maybe_rect.is_some_and(|rect| rect.contains(point)) {
       return false;
-    };
+    }
     if self.maybe_gesture.is_some() {
       return true;
     }
     self.maybe_notice = None;
     if button == StageButton::Select {
-      if let Some(projection) = self.displayed_projection(rect) {
+      if let Some(projection) = self.displayed_projection().filter(|projection| projection.rect.contains(point)) {
         self.begin_selection(projection, point);
       }
-    } else {
+    } else if !self.camera_view {
       self.frame_project_after_load = false;
       self.maybe_gesture = Some(Gesture::Camera { button, last: point });
     }
@@ -549,7 +644,7 @@ impl Stage {
     if self.maybe_rect.is_none_or(|rect| !rect.contains(to_vec(point))) {
       return false;
     }
-    if self.maybe_gesture.is_none() {
+    if !self.camera_view && self.maybe_gesture.is_none() {
       self.camera.zoom(steps);
       self.camera_changed();
     }
@@ -601,6 +696,9 @@ impl Stage {
       _ => None,
     };
     if let Some(offset) = offset {
+      if self.camera_view {
+        return true;
+      }
       self.cancel_gesture();
       if modifiers.shift_key() {
         let height = self.maybe_rect.map_or(1.0, |rect| rect.size.y);
@@ -634,6 +732,9 @@ impl Stage {
         return true;
       },
       Key::Character(value @ ("+" | "=" | "-")) => {
+        if self.camera_view {
+          return true;
+        }
         self.cancel_gesture();
         self.camera.zoom(if *value == "-" { -1.0 } else { 1.0 });
         self.camera_changed();
@@ -653,6 +754,20 @@ impl Stage {
       StageAction::Add(_) | StageAction::Delete | StageAction::Undo | StageAction::Redo
     );
     match action {
+      StageAction::CameraSettings => {
+        if self.editor.document().render_camera().is_none() {
+          self.create_render_camera()?;
+          self.camera_inspector = true;
+        } else {
+          self.camera_inspector = !self.camera_inspector;
+        }
+      },
+      StageAction::ToggleCameraView if self.editor.document().render_camera().is_some() => {
+        self.camera_view = !self.camera_view;
+        self.maybe_image = None;
+      },
+      StageAction::CancelCapture => self.capture.cancel(),
+      StageAction::UploadCapture => self.capture.upload(),
       StageAction::RetryAsset(id) => {
         let retried = self.assets.retry(&id);
         if retried || self.assets.model(&id).is_some() {
@@ -683,7 +798,7 @@ impl Stage {
         self.snap = !self.snap;
         self.maybe_notice = Some(if self.snap { "Snapping on." } else { "Snapping off." }.into());
       },
-      StageAction::Frame => self.frame_selection(),
+      StageAction::Frame if !self.camera_view => self.frame_selection(),
       StageAction::Undo => {
         if self.editor.undo()? {
           self.maybe_notice = Some("Change undone.".into());
@@ -727,16 +842,56 @@ impl Stage {
       },
       StageAction::RetryViewport => self.maybe_render_error = None,
       StageAction::Viewport
+      | StageAction::Frame
+      | StageAction::ToggleCameraView
       | StageAction::Edit(_)
       | StageAction::ImportGlb
       | StageAction::OpenProject
-      | StageAction::SaveProject => return Ok(()),
+      | StageAction::SaveProject
+      | StageAction::CapturePng
+      | StageAction::RetryCapture => return Ok(()),
     }
     if changes_membership {
       self.assets.sync(self.editor.document(), &self.asset_directory);
     }
+    if self.camera_view && self.editor.document().render_camera().is_none() {
+      self.camera_view = false;
+      self.maybe_image = None;
+    }
     self.invalidate();
     Ok(())
+  }
+
+  fn create_render_camera(&mut self) -> Result<(), StageError> {
+    let document = self.editor.document();
+    let id = (1..=document.cameras().len())
+      .map(|number| format!("render-{number}"))
+      .find(|id| document.cameras().iter().all(|camera| camera.id != *id))
+      .unwrap_or_else(|| format!("render-{}", document.cameras().len() + 1));
+    self.editor.execute(SceneCommand::CreateRenderCamera(camera::default_camera(id)))?;
+    self.maybe_notice = Some("Render camera added.".into());
+    Ok(())
+  }
+
+  fn set_camera_number(&mut self, field: CameraField, text: &str) -> bool {
+    let Some(mut camera) = self.editor.document().render_camera().cloned() else { return false };
+    if let Err(error) = field.set(&mut camera, text) {
+      self.maybe_notice = Some(error);
+      return false;
+    }
+    match self.editor.execute(SceneCommand::SetCamera(camera)) {
+      Ok(changed) => {
+        if changed {
+          self.maybe_notice = Some("Render camera updated.".into());
+          self.invalidate();
+        }
+        true
+      },
+      Err(error) => {
+        self.maybe_notice = Some(error.to_string());
+        false
+      },
+    }
   }
 
   fn add_primitive(&mut self, shape: PrimitiveKind) -> Result<(), StageError> {
@@ -1031,6 +1186,7 @@ impl Stage {
         self.assets.replace_scene(&document, &self.asset_directory);
         self.editor = SceneEditor::new(*document);
         self.editor.set_tool(StageTool::Translate);
+        self.camera_view &= self.editor.document().render_camera().is_some();
         self.camera = OrbitCamera::new(Vec3::new(0.0, 0.42, 0.0), 0.65, 0.55, 7.1);
         self.camera_changed();
         let selection = self.editor.document().nodes().first().map(|node| node.id.clone());
@@ -1083,12 +1239,12 @@ impl Stage {
     self.invalidate();
   }
 
-  fn displayed_projection(&self, rect: ViewportRect) -> Option<Projection> {
+  fn displayed_projection(&self) -> Option<Projection> {
     let (stamp, _) = self.maybe_image.as_ref()?;
     if stamp.revision != self.revision {
       return None;
     }
-    stamp.camera.project(rect)
+    Some(stamp.projection)
   }
 
   fn invalidate(&mut self) {
@@ -1106,7 +1262,15 @@ impl Stage {
     {
       return;
     }
-    let Some(projection) = self.camera.project(rect) else {
+    let preview = self
+      .camera_view
+      .then(|| self.editor.document().render_camera().and_then(|camera| render_camera_projection(camera, rect)))
+      .flatten();
+    if self.camera_view && preview.is_none() {
+      self.camera_view = false;
+      self.maybe_notice = Some("Adjust the render camera position, rotation, or focal length to use its preview.".into());
+    }
+    let Some(projection) = preview.or_else(|| self.camera.project(rect)) else {
       return;
     };
     if self.maybe_worker.is_none() {
@@ -1119,7 +1283,7 @@ impl Stage {
       }
     }
     let stamp = Stamp {
-      camera: self.camera,
+      projection,
       revision: self.revision,
       scene: self.assets.scene(),
       sent: Instant::now(),
@@ -1138,53 +1302,28 @@ impl Stage {
     let scale = rect.scale.min(MAX_TEXTURE_EDGE / rect.size.max_element());
     let session = self.editor.session();
     let document = self.editor.document();
-    let objects = document
-      .nodes()
-      .iter()
-      .filter_map(|node| {
-        let shape = shape(node)?;
-        let pose = world_pose(document, &node.id, session.maybe_drag_preview.as_ref())?;
-        pose.visible.then(|| RenderObject {
-          shape,
-          matrix: pose.matrix.to_cols_array_2d(),
-          color: match node.material.maybe_color {
-            Some(MaterialColor::Rgb(color)) => rgb24(color),
-            _ => components(primitive_color(shape)),
-          },
-          selected: session.maybe_selected_node.as_deref() == Some(node.id.as_str()),
-        })
-      })
-      .collect();
-    let assets = document
-      .nodes()
-      .iter()
-      .filter_map(|node| {
-        let pose = world_pose(document, &node.id, session.maybe_drag_preview.as_ref()).filter(|pose| pose.visible)?;
-        let (key, asset) = self.assets.model_for_render(&node.id)?;
-        Some(RenderAsset {
-          key,
-          asset,
-          matrix: pose.matrix.to_cols_array_2d(),
-          selected: session.maybe_selected_node.as_deref() == Some(node.id.as_str()),
-          maybe_color: node.material.maybe_color.as_ref().and_then(material_color),
-          maybe_metallic: node
-            .material
-            .maybe_metalness
-            .map(|metallic| metallic.clamp(0.0, 1.0) as f32),
-        })
-      })
-      .collect();
-    let overlays = self
+    let (objects, assets) = render_geometry(
+      document,
+      session.maybe_drag_preview.as_ref(),
+      session.maybe_selected_node.as_deref(),
+      |id| self.assets.model_for_render(id),
+    );
+    let mut overlays = if self.camera_view {
+      Vec::new()
+    } else {
+      document.render_camera().map_or_else(Vec::new, |camera| camera::guides(camera, projection))
+    };
+    if let Some(gizmo) = self
       .selected_pose()
       .filter(|(node, _)| self.model_bounds(node).is_some())
       .and_then(|(_, pose)| Gizmo::new(pose, projection, session.tool, self.space))
-      .map_or_else(Vec::new, |gizmo| {
-        let active = match &self.maybe_gesture {
-          Some(Gesture::Transform(drag)) => Some(drag.axis()),
-          _ => None,
-        };
-        overlay_vertices(gizmo, rect, session.tool, active)
-      });
+    {
+      let active = match &self.maybe_gesture {
+        Some(Gesture::Transform(drag)) => Some(drag.axis()),
+        _ => None,
+      };
+      overlays.extend(overlay_vertices(gizmo, rect, session.tool, active));
+    }
     RenderInput {
       width: (rect.size.x * scale).round().max(1.0) as u32,
       height: (rect.size.y * scale).round().max(1.0) as u32,
@@ -1193,13 +1332,46 @@ impl Stage {
       objects,
       assets,
       overlays,
-      palette: ViewportPalette {
-        background: components(t::STAGE_BACKGROUND),
-        grid: components(t::STAGE_GRID),
-        major_grid: components(t::STAGE_GRID_MAJOR),
-        outline: components(t::STAGE_OUTLINE),
-      },
+      palette: stage_palette(),
     }
+  }
+
+  fn capture_input(&self) -> Result<RenderInput, String> {
+    let document = self.editor.document();
+    let camera = document.render_camera().ok_or("Add a render camera, then retry the PNG capture.")?;
+    let size = camera.output();
+    let CameraOutput { width, height } = CameraOutput::new(size.width, size.height).map_err(|error| error.to_string())?;
+    let rect = ViewportRect { origin: Vec2::ZERO, size: Vec2::new(width as f32, height as f32), scale: 1.0 };
+    let projection = render_camera_projection(camera, rect)
+      .ok_or("Adjust the render camera position, rotation, or focal length, then retry.")?;
+    for node in document.nodes() {
+      let pose = world_pose(document, &node.id, None)
+        .ok_or_else(|| format!("Adjust the transform of {}, then retry the PNG capture.", node.name))?;
+      if !pose.visible {
+        continue;
+      }
+      match &node.kind {
+        NodeKind::Asset { .. } if self.assets.model(&node.id).is_none() => {
+          return Err(format!("Load {} in the Outliner or hide it, then retry the PNG capture.", node.name));
+        },
+        NodeKind::Placeholder { .. } | NodeKind::Primitive { .. } if shape(node).is_none() => {
+          return Err(format!("Hide the unsupported object {}, then retry the PNG capture.", node.name));
+        },
+        _ => {},
+      }
+    }
+    // Only committed transforms, camera optics and immutable decoded asset handles cross the worker boundary.
+    let (objects, assets) = render_geometry(document, None, None, |id| self.assets.snapshot_model(id));
+    Ok(RenderInput {
+      width,
+      height,
+      view_projection: projection.view_projection.to_cols_array_2d(),
+      eye: projection.eye.to_array(),
+      objects,
+      assets,
+      overlays: Vec::new(),
+      palette: stage_palette(),
+    })
   }
 
   fn render_error(&mut self, error: String) {
@@ -1224,14 +1396,7 @@ impl Field {
     if self.group == FieldGroup::Rotation {
       value = value.to_degrees();
     }
-    let precision = if self.group == FieldGroup::Rotation { 2 } else { 3 };
-    if value.abs() < 0.5 * 10_f64.powi(-(precision as i32)) {
-      value = 0.0;
-    }
-    format!("{value:.precision$}")
-      .trim_end_matches('0')
-      .trim_end_matches('.')
-      .into()
+    format_number(value, if self.group == FieldGroup::Rotation { 2 } else { 3 })
   }
 
   fn values_mut(self, transform: &mut Transform) -> &mut [f64; 3] {
@@ -1241,6 +1406,56 @@ impl Field {
       FieldGroup::Scale => &mut transform.scale,
     }
   }
+}
+
+fn render_geometry(
+  document: &StageDocument,
+  maybe_preview: Option<&DragPreview>,
+  maybe_selected: Option<&str>,
+  mut model: impl FnMut(&str) -> Option<(u64, Arc<DecodedAsset>)>,
+) -> (Vec<RenderObject>, Vec<RenderAsset>) {
+  let mut objects = Vec::new();
+  let mut assets = Vec::new();
+  for node in document.nodes() {
+    let Some(pose) = world_pose(document, &node.id, maybe_preview).filter(|pose| pose.visible) else { continue };
+    let matrix = pose.matrix.to_cols_array_2d();
+    let selected = maybe_selected == Some(node.id.as_str());
+    let maybe_color = node.material.maybe_color.as_ref().and_then(material_color);
+    if let Some(shape) = shape(node) {
+      objects.push(RenderObject {
+        shape,
+        matrix,
+        color: maybe_color.unwrap_or_else(|| components(primitive_color(shape))),
+        selected,
+      });
+    } else if let Some((key, asset)) = model(&node.id) {
+      assets.push(RenderAsset {
+        key,
+        asset,
+        matrix,
+        selected,
+        maybe_color,
+        maybe_metallic: node.material.maybe_metalness.map(|metallic| metallic.clamp(0.0, 1.0) as f32),
+      });
+    }
+  }
+  (objects, assets)
+}
+
+fn stage_palette() -> ViewportPalette {
+  ViewportPalette {
+    background: components(t::STAGE_BACKGROUND),
+    grid: components(t::STAGE_GRID),
+    major_grid: components(t::STAGE_GRID_MAJOR),
+    outline: components(t::STAGE_OUTLINE),
+  }
+}
+
+fn format_number(mut value: f64, precision: usize) -> String {
+  if value.abs() < 0.5 * 10_f64.powi(-(precision as i32)) {
+    value = 0.0;
+  }
+  format!("{value:.precision$}").trim_end_matches('0').trim_end_matches('.').into()
 }
 
 fn overlay_vertices(gizmo: Gizmo, rect: ViewportRect, tool: StageTool, active: Option<Axis>) -> Vec<OverlayVertex> {
