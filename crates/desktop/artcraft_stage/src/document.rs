@@ -7,6 +7,7 @@ use thiserror::Error;
 
 /// Version of the native document envelope. The web scene version lives in its source JSON.
 pub const STAGE_VERSION: u32 = 1;
+const DEFAULT_FOCAL_LENGTH_MM: f64 = 35.0;
 
 /// The persisted scene. Changes go through the editor so the graph stays valid.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -110,6 +111,16 @@ pub struct StageCamera {
   pub maybe_focal_length_mm: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub maybe_look_at: Option<[f64; 3]>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub maybe_output: Option<CameraOutput>,
+}
+
+/// Pixel dimensions and framing aspect for a rendered still.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraOutput {
+  pub width: u32,
+  pub height: u32,
 }
 
 /// A camera entry retained from a web scene that the native camera model cannot represent.
@@ -162,6 +173,12 @@ pub enum StageError {
   UnknownCamera(String),
   #[error("The focal length for camera {0:?} must be positive and finite")]
   InvalidFocalLength(String),
+  #[error(
+    "Output size {width}×{height} is outside the capture limits. Use positive dimensions up to {edge} px per edge and at most {pixels} pixels total",
+    edge = CameraOutput::MAX_EDGE,
+    pixels = CameraOutput::MAX_PIXELS
+  )]
+  InvalidCameraOutput { width: u32, height: u32 },
   #[error("Camera {0:?} is used for rendering. Choose another render camera or clear the selection first")]
   RenderCameraInUse(String),
   #[error("Finish or cancel the active transform gesture first")]
@@ -415,6 +432,14 @@ impl StageNode {
 }
 
 impl StageCamera {
+  pub fn output(&self) -> CameraOutput {
+    self.maybe_output.unwrap_or_default()
+  }
+
+  pub fn focal_length_mm(&self) -> f64 {
+    self.maybe_focal_length_mm.unwrap_or(DEFAULT_FOCAL_LENGTH_MM)
+  }
+
   pub(crate) fn validate(&self) -> Result<(), StageError> {
     validate_id(&self.id, "camera")?;
     self.transform.validate(&self.id)?;
@@ -430,7 +455,33 @@ impl StageCamera {
     {
       return Err(StageError::InvalidFocalLength(self.id.clone()));
     }
+    let output = self.output();
+    CameraOutput::new(output.width, output.height)?;
     Ok(())
+  }
+}
+
+impl CameraOutput {
+  pub const MAX_EDGE: u32 = 4096;
+  pub const MAX_PIXELS: u64 = 4096 * 2304;
+
+  pub fn new(width: u32, height: u32) -> Result<Self, StageError> {
+    if width == 0 || height == 0 || width.max(height) > Self::MAX_EDGE
+      || u64::from(width) * u64::from(height) > Self::MAX_PIXELS
+    {
+      return Err(StageError::InvalidCameraOutput { width, height });
+    }
+    Ok(Self { width, height })
+  }
+
+  pub fn aspect(self) -> f32 {
+    self.width as f32 / self.height as f32
+  }
+}
+
+impl Default for CameraOutput {
+  fn default() -> Self {
+    Self { width: 1440, height: 900 }
   }
 }
 

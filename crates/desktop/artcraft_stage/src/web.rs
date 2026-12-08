@@ -328,6 +328,7 @@ fn read_camera(raw: &Value, index: usize, camera_ids: &HashMap<&str, usize>) -> 
     transform,
     maybe_focal_length_mm: Some(focal_length),
     maybe_look_at: Some(look_at),
+    maybe_output: None,
   })
 }
 
@@ -697,6 +698,9 @@ fn patch_camera(
 ) {
   if before.transform.scale != after.transform.scale {
     issue(issues, entry, "The Web Stage camera format has no scale.");
+  }
+  if before.maybe_output != after.maybe_output {
+    issue(issues, entry, "Custom camera output dimensions require the native Stage format.");
   }
   patch_vector(object, "position", before.transform.position, after.transform.position);
   patch_vector(object, "rotation", before.transform.rotation, after.transform.rotation);

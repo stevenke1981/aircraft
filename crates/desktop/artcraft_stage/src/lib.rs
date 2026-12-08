@@ -9,7 +9,7 @@ pub mod viewport;
 pub mod web;
 
 pub use document::{
-  AssetReference, MaterialColor, NodeKind, PrimitiveKind, STAGE_VERSION, StageCamera, StageDocument, StageError,
+  AssetReference, CameraOutput, MaterialColor, NodeKind, PrimitiveKind, STAGE_VERSION, StageCamera, StageDocument, StageError,
   StageMaterial, StageNode, StagePlaceholder, Transform,
 };
 pub use editor::{DragPreview, SceneCommand, SceneEditor, StageSession, StageTool, ViewportCamera};

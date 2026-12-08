@@ -2,13 +2,14 @@
 
 mod gizmo;
 
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{DQuat, EulerRot, Mat4, Quat, Vec2, Vec3};
 
-use crate::{DragPreview, NodeKind, PrimitiveKind, StageDocument, StageNode, Transform, ViewportCamera};
+use crate::{CameraOutput, DragPreview, NodeKind, PrimitiveKind, StageCamera, StageDocument, StageNode, Transform, ViewportCamera};
 
 pub use gizmo::{Axis, Gizmo, GizmoDrag, HandleSegment, Space, transform_along_axis};
 
-const FOV_Y: f32 = 45.0_f32.to_radians();
+const ORBIT_FOV_Y: f32 = 45.0_f32.to_radians();
+const RENDER_SENSOR_HEIGHT_MM: f64 = 24.0;
 const NEAR: f32 = 0.025;
 const FAR: f32 = 512.0;
 
@@ -34,6 +35,7 @@ pub struct Projection {
   pub eye: Vec3,
   inverse: Mat4,
   forward: Vec3,
+  tangent_half_fov: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +68,18 @@ impl ViewportRect {
   fn logical_point(self, ndc: Vec2) -> Vec2 {
     self.origin + self.size * Vec2::new((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5)
   }
+
+  fn is_valid(self) -> bool {
+    self.origin.is_finite() && self.size.is_finite() && self.size.min_element() > 0.0
+  }
+
+  /// Fit a centered rectangle with the given positive finite aspect ratio.
+  /// The caller provides a valid viewport and aspect ratio.
+  pub fn fit_aspect(self, aspect: f32) -> Self {
+    let height = self.size.y.min(self.size.x / aspect);
+    let size = Vec2::new(height * aspect, height);
+    Self { origin: self.origin + (self.size - size) * 0.5, size, ..self }
+  }
 }
 
 impl OrbitCamera {
@@ -76,16 +90,10 @@ impl OrbitCamera {
   }
 
   pub fn project(self, rect: ViewportRect) -> Option<Projection> {
-    if !rect.origin.is_finite() || !rect.size.is_finite() || rect.size.min_element() <= 0.0 {
-      return None;
-    }
     let eye = self.eye();
     let forward = (self.target - eye).try_normalize()?;
     let view = Mat4::look_at_rh(eye, self.target, Vec3::Y);
-    let perspective = Mat4::perspective_rh(FOV_Y, rect.size.x / rect.size.y, NEAR, FAR);
-    let view_projection = perspective * view;
-    let inverse = view_projection.inverse();
-    inverse.is_finite().then_some(Projection { rect, view_projection, eye, inverse, forward })
+    Projection::new(rect, view, eye, forward, rect.size.x / rect.size.y, ORBIT_FOV_Y)
   }
 
   pub fn orbit(&mut self, radians: Vec2) {
@@ -98,7 +106,7 @@ impl OrbitCamera {
       return;
     }
     let rotation = self.rotation();
-    let units = 2.0 * self.distance * (FOV_Y * 0.5).tan() / viewport_height;
+    let units = 2.0 * self.distance * (ORBIT_FOV_Y * 0.5).tan() / viewport_height;
     self.target += rotation * Vec3::new(-points.x, points.y, 0.0) * units;
   }
 
@@ -107,7 +115,7 @@ impl OrbitCamera {
   }
 
   pub fn frame(&mut self, center: Vec3, radius: f32, rect: ViewportRect) {
-    let half_fov = (FOV_Y * 0.5).tan() * (rect.size.x / rect.size.y).min(1.0);
+    let half_fov = (ORBIT_FOV_Y * 0.5).tan() * (rect.size.x / rect.size.y).min(1.0);
     self.target = center;
     self.distance = (radius.max(0.12) * 1.5 / half_fov).clamp(0.1, FAR * 0.5);
   }
@@ -126,7 +134,63 @@ impl OrbitCamera {
   }
 }
 
+/// Fit the render camera's framing in a centered letterbox using its output aspect.
+pub fn render_camera_projection(camera: &StageCamera, rect: ViewportRect) -> Option<Projection> {
+  let (aspect, fov_y) = render_camera_lens(camera)?;
+  let (eye, rotation) = render_camera_pose(camera)?;
+  let view = Mat4::from_rotation_translation(rotation, eye).inverse();
+  Projection::new(rect.fit_aspect(aspect), view, eye, rotation * Vec3::NEG_Z, aspect, fov_y)
+}
+
+/// Four spokes from the camera eye followed by four frame edges, starting at top left.
+pub fn render_camera_frustum(camera: &StageCamera, distance: f32) -> Option<[[Vec3; 2]; 8]> {
+  if !distance.is_finite() || distance <= 0.0 {
+    return None;
+  }
+  let (aspect, fov_y) = render_camera_lens(camera)?;
+  let (eye, rotation) = render_camera_pose(camera)?;
+  let height = distance * (fov_y * 0.5).tan();
+  let width = height * aspect;
+  let points = [(-width, height), (width, height), (width, -height), (-width, -height)]
+    .map(|(x, y)| eye + rotation * Vec3::new(x, y, -distance));
+  if !points.iter().all(|point| point.is_finite()) {
+    return None;
+  }
+  let [a, b, c, d] = points;
+  Some([[eye, a], [eye, b], [eye, c], [eye, d], [a, b], [b, c], [c, d], [d, a]])
+}
+
+fn render_camera_lens(camera: &StageCamera) -> Option<(f32, f32)> {
+  let output = camera.output();
+  let aspect = CameraOutput::new(output.width, output.height).ok()?.aspect();
+  let focal = camera.focal_length_mm();
+  let fov_y = (2.0 * ((RENDER_SENSOR_HEIGHT_MM * 0.5) / focal).atan()) as f32;
+  (fov_y > 0.0 && fov_y < std::f32::consts::PI).then_some((aspect, fov_y))
+}
+
+fn render_camera_pose(camera: &StageCamera) -> Option<(Vec3, Quat)> {
+  let eye = Vec3::from_array(camera.transform.position.map(|value| value as f32));
+  let [x, y, z] = camera.transform.rotation;
+  if !eye.is_finite() || ![x, y, z].into_iter().all(f64::is_finite) {
+    return None;
+  }
+  // Camera rotation is authoritative. Scale and the legacy look-at target
+  // are retained in the document but do not change the optical frame.
+  let orientation = DQuat::from_euler(EulerRot::XYZ, x, y, z).as_quat();
+  Some((eye, orientation))
+}
+
 impl Projection {
+  fn new(rect: ViewportRect, view: Mat4, eye: Vec3, forward: Vec3, aspect: f32, fov_y: f32) -> Option<Self> {
+    if !rect.is_valid() || !aspect.is_finite() || aspect <= 0.0 {
+      return None;
+    }
+    let view_projection = Mat4::perspective_rh(fov_y, aspect, NEAR, FAR) * view;
+    let inverse = view_projection.inverse();
+    let tangent_half_fov = (fov_y * 0.5).tan();
+    inverse.is_finite().then_some(Self { rect, view_projection, eye, inverse, forward, tangent_half_fov })
+  }
+
   pub fn point(self, world: Vec3) -> Option<Vec2> {
     let clip = self.view_projection * world.extend(1.0);
     if !clip.is_finite() || clip.w <= NEAR || clip.z > clip.w {
@@ -154,7 +218,7 @@ impl Projection {
   }
 
   fn units_per_point(self, world: Vec3) -> f32 {
-    2.0 * (world - self.eye).dot(self.forward) * (FOV_Y * 0.5).tan() / self.rect.size.y
+    2.0 * (world - self.eye).dot(self.forward) * self.tangent_half_fov / self.rect.size.y
   }
 }
 

@@ -14,6 +14,14 @@ Stage uses a right-handed coordinate system with +Y up. Cameras face local −Z.
 
 The native envelope uses integer `version: 1`. The original web version stays with the imported source. The web editor writes `version: 2` for a fresh scene, and older saves may omit metadata such as `user_data` or use an empty timeline string. [SaveManager](../../../frontend/libs/components/pagescene/src/lib/engine/save_manager.ts) · [Web editor defaults](../../../frontend/libs/components/pagescene/src/lib/engine/editor.ts)
 
+## Render camera
+
+A document camera uses its position and intrinsic XYZ rotation to look along local −Z. Create and assign a camera in one undo step with `SceneCommand::CreateRenderCamera`. Apply later optics or pose edits with `SceneCommand::SetCamera`. The orbit viewport camera lives in the editing session.
+
+The render projection uses a fixed 24 mm vertical sensor, matching the Web Stage camera controller. Vertical field of view is `2 × atan(24 / (2 × focal_length_mm))`. Horizontal field of view is `2 × atan(tan(vertical_fov / 2) × width / height)`. The preview fits the output aspect within the viewport, centered, and the frustum uses the same field of view. [Camera controller](../../../frontend/libs/components/pagescene/src/lib/engine/editor/CameraController.ts) · [Capture test scene](examples/PHASE7_FIXTURE.md)
+
+Older files without output dimensions use 1440 × 900. Cameras without a focal length use 35 mm. Capture accepts positive dimensions up to 4,096 pixels per edge and 9,437,184 pixels total, including 4096 × 2304. Native projects can store custom output dimensions. Imported web projects preserve their original aspect metadata in the web source.
+
 ## Web scene compatibility
 
 `web::read_web_scene` projects flat object roots, ArtCraft asset references, material values, and supported render-camera records. SaveManager uses the first camera other than `main` for rendering. Viewport camera data and the web's `selectedCameraId` stay in the original source for round trips. Skybox, timeline, and other metadata are retained as JSON. Unsupported scene entries appear as `NodeKind::Placeholder`. `camera_placeholders` exposes opaque camera records. Both provide an explanation and the original entry. [Web object format](../../../frontend/libs/components/pagescene/src/lib/proxy/storyteller_proxy_3d_object.ts) · [Camera controller](../../../frontend/libs/components/pagescene/src/lib/engine/editor/CameraController.ts)

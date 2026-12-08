@@ -26,6 +26,8 @@ pub enum SceneCommand {
   },
   /// Update an existing render camera by ID or insert a new one.
   SetCamera(StageCamera),
+  /// Create a unique camera and make it the render camera in one history edit.
+  CreateRenderCamera(StageCamera),
   RemoveCamera {
     id: String,
   },
@@ -72,6 +74,11 @@ enum Edit {
     after: Transform,
   },
   Camera(Box<EntryEdit<StageCamera>>),
+  CreateRenderCamera {
+    index: usize,
+    camera: Box<StageCamera>,
+    maybe_previous: Option<String>,
+  },
   RenderCamera {
     maybe_before: Option<String>,
     maybe_after: Option<String>,
@@ -243,6 +250,17 @@ impl SceneEditor {
         }
         Edit::Camera(Box::new(EntryEdit::new(index, maybe_before.cloned(), Some(camera))))
       },
+      SceneCommand::CreateRenderCamera(camera) => {
+        camera.validate()?;
+        if self.document.camera_index(&camera.id).is_some() {
+          return Err(StageError::DuplicateCamera(camera.id));
+        }
+        Edit::CreateRenderCamera {
+          index: self.document.cameras().len(),
+          camera: Box::new(camera),
+          maybe_previous: self.document.data().maybe_render_camera.clone(),
+        }
+      },
       SceneCommand::RemoveCamera { id } => {
         let index = self
           .document
@@ -330,6 +348,26 @@ impl SceneEditor {
             *camera = new.clone();
           },
           _ => return Err(StageError::HistoryMismatch),
+        }
+      },
+      Edit::CreateRenderCamera { index, camera, maybe_previous } => {
+        let render_camera = self.document.data().maybe_render_camera.as_deref();
+        let cameras = self.document.cameras();
+        if forward {
+          if render_camera != maybe_previous.as_deref()
+            || cameras.len() != *index
+            || self.document.camera_index(&camera.id).is_some()
+          {
+            return Err(StageError::HistoryMismatch);
+          }
+          self.document.cameras_mut().push(camera.as_ref().clone());
+          self.document.set_render_camera(Some(camera.id.clone()));
+        } else {
+          if render_camera != Some(camera.id.as_str()) || cameras.get(*index) != Some(camera.as_ref()) {
+            return Err(StageError::HistoryMismatch);
+          }
+          self.document.cameras_mut().remove(*index);
+          self.document.set_render_camera(maybe_previous.clone());
         }
       },
       Edit::RenderCamera {

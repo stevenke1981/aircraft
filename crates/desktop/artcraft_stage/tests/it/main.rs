@@ -1,4 +1,5 @@
 mod asset;
+mod camera;
 mod project;
 mod viewport;
 mod web;
@@ -232,6 +233,7 @@ fn camera(id: &str) -> StageCamera {
     transform: Transform::default(),
     maybe_focal_length_mm: Some(35.0),
     maybe_look_at: None,
+    maybe_output: None,
   }
 }
 

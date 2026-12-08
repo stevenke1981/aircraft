@@ -1,9 +1,26 @@
 use artcraft_stage::web::{SaveIssue, WebSceneError, read_web_scene, write_web_scene};
-use artcraft_stage::{AssetReference, MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument};
+use artcraft_stage::{AssetReference, CameraOutput, MaterialColor, NodeKind, PrimitiveKind, SceneCommand, SceneEditor, StageDocument};
 use serde_json::{Value, json};
 
 const CURRENT: &str = include_str!("../fixtures/save_manager_v2.json");
 const LEGACY: &str = include_str!("../fixtures/save_manager_legacy.json");
+
+#[test]
+fn web_exports_report_new_native_camera_output_without_changing_original_json() {
+  let source = json_value(CURRENT);
+  let mut editor = SceneEditor::new(read_web_scene(CURRENT).unwrap());
+  let mut camera = editor.document().render_camera().unwrap().clone();
+  assert!(camera.maybe_output.is_none());
+  camera.maybe_output = Some(CameraOutput::new(731, 447).unwrap());
+  let name = camera.name.clone();
+  let id = camera.id.clone();
+  assert!(editor.execute(SceneCommand::SetCamera(camera)).unwrap());
+  assert!(save_issues(editor.document()).iter().any(|issue| {
+    issue.entry.contains(&name) && issue.entry.contains(&id) && issue.reason.contains("output dimensions")
+  }));
+  assert!(editor.undo().unwrap());
+  assert_eq!(json_value(&write_web_scene(editor.document()).unwrap()), source);
+}
 
 #[test]
 fn web_projection_and_round_trip_keep_scene_meaning() {
