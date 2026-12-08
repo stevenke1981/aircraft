@@ -114,7 +114,8 @@ fn cube() -> (Vec<MeshVertex>, Vec<u32>) {
   ] {
     let first = vertices.len() as u32;
     for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
-      vertices.push(MeshVertex { position: (normal * 0.5 + right * x + up * y).to_array(), normal: normal.to_array() });
+      vertices
+        .push(MeshVertex { position: (normal * 0.5 + right * x + up * y).to_array(), normal: normal.to_array() });
     }
     indices.extend([0, 1, 2, 0, 2, 3].map(|index| first + index));
   }
@@ -143,7 +144,10 @@ fn sphere() -> (Vec<MeshVertex>, Vec<u32>) {
 
 fn plane() -> (Vec<MeshVertex>, Vec<u32>) {
   let vertices = [[-0.5, 0.0, -0.5], [-0.5, 0.0, 0.5], [0.5, 0.0, 0.5], [0.5, 0.0, -0.5]];
-  (vertices.into_iter().map(|position| MeshVertex { position, normal: [0.0, 1.0, 0.0] }).collect(), vec![0, 1, 2, 0, 2, 3])
+  (
+    vertices.into_iter().map(|position| MeshVertex { position, normal: [0.0, 1.0, 0.0] }).collect(),
+    vec![0, 1, 2, 0, 2, 3],
+  )
 }
 
 fn cylinder() -> (Vec<MeshVertex>, Vec<u32>) {

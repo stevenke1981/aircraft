@@ -199,7 +199,11 @@ impl AssetResources {
     source: &AssetTexture,
     srgb: bool,
   ) -> wgpu::TextureView {
-    let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+    let format = if srgb {
+      wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+      wgpu::TextureFormat::Rgba8Unorm
+    };
     let texture = rgba_texture(device, source.width, source.height, format);
     write_rgba(queue, &texture, source.width, source.height, &source.rgba);
     self.mips.encode(device, encoder, &texture, srgb);
@@ -218,14 +222,20 @@ impl AssetResources {
     let uniform = MaterialUniform {
       base_color: material.base_color,
       surface: [material.metallic, material.roughness, material.normal_scale, material.alpha_cutoff.unwrap_or(-1.0)],
-      flags: [f32::from(u8::from(material.double_sided)), f32::from(u8::from(material.maybe_normal.is_some())), 0.0, 0.0],
+      flags: [
+        f32::from(u8::from(material.double_sided)),
+        f32::from(u8::from(material.maybe_normal.is_some())),
+        0.0,
+        0.0,
+      ],
     };
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
       label: Some("Stage glTF material parameters"),
       contents: bytemuck::bytes_of(&uniform),
       usage: wgpu::BufferUsages::UNIFORM,
     });
-    let map_entry = |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+    let map_entry =
+      |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
     device.create_bind_group(&wgpu::BindGroupDescriptor {
       label: Some("Stage glTF material"),
       layout: &self.material_layout,
@@ -265,9 +275,11 @@ impl UploadPlan {
     for &index in &materials {
       let material = asset.materials.get(index).ok_or("A model mesh references a missing material.")?;
       bytes = bytes.saturating_add(size_of::<MaterialUniform>() as u64);
-      for (index, srgb) in
-        [(material.maybe_base_color, true), (material.maybe_metallic_roughness, false), (material.maybe_normal, false)]
-      {
+      for (index, srgb) in [
+        (material.maybe_base_color, true),
+        (material.maybe_metallic_roughness, false),
+        (material.maybe_normal, false),
+      ] {
         if let Some(index) = index {
           textures.insert(TextureKey { index, srgb });
         }
@@ -416,7 +428,9 @@ fn rgba_texture(device: &wgpu::Device, width: u32, height: u32, format: wgpu::Te
     sample_count: 1,
     dimension: wgpu::TextureDimension::D2,
     format,
-    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    usage: wgpu::TextureUsages::TEXTURE_BINDING
+      | wgpu::TextureUsages::COPY_DST
+      | wgpu::TextureUsages::RENDER_ATTACHMENT,
     view_formats: &[],
   })
 }

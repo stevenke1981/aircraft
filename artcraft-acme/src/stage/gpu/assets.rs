@@ -74,14 +74,7 @@ impl AssetRenderer {
     if let Some(error) = pollster::block_on(scope.pop()) {
       return Err(format!("Stage could not initialize model rendering. {error}"));
     }
-    Ok(Self {
-      resources,
-      cache: HashMap::new(),
-      resident_bytes: 0,
-      frame: 0,
-      instances: Vec::new(),
-      vertex_buffer,
-    })
+    Ok(Self { resources, cache: HashMap::new(), resident_bytes: 0, frame: 0, instances: Vec::new(), vertex_buffer })
   }
 
   pub(super) fn prepare(
@@ -89,6 +82,7 @@ impl AssetRenderer {
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     assets: &[RenderAsset],
+    include_selection: bool,
   ) -> Result<AssetFrame, String> {
     if assets.is_empty() {
       return Ok(AssetFrame::default());
@@ -107,17 +101,14 @@ impl AssetRenderer {
     let mut active_triangles = 0;
     let mut uploads = Vec::new();
     let limits = device.limits();
-    for group in group_assets(assets) {
+    for group in group_assets(assets, include_selection) {
       let Some(&model) = group.first() else {
         continue;
       };
       let key = model.key;
       let triangles = model.asset.triangle_count.saturating_mul(group.len());
       if triangles > MAX_VISIBLE_TRIANGLES - active_triangles {
-        frame.issue(
-          key,
-          "The viewport triangle budget is full. Hide other model instances to free space.".into(),
-        );
+        frame.issue(key, "The viewport triangle budget is full. Hide other model instances to free space.".into());
         continue;
       }
       if group.iter().any(|item| {
@@ -130,14 +121,7 @@ impl AssetRenderer {
         (cached.bytes, None)
       } else {
         match UploadPlan::new(&model.asset, &limits) {
-          Ok(plan) => (
-            plan.bytes,
-            Some(PendingAsset {
-              key,
-              source: &model.asset,
-              plan,
-            }),
-          ),
+          Ok(plan) => (plan.bytes, Some(PendingAsset { key, source: &model.asset, plan })),
           Err(error) => {
             frame.issue(key, error);
             continue;
@@ -152,7 +136,7 @@ impl AssetRenderer {
         frame.issue(key, GPU_CAPACITY_MESSAGE.into());
         continue;
       }
-      frame.batches.push(self.append_group(key, &group));
+      frame.batches.push(self.append_group(key, &group, include_selection));
       active.insert(key);
       active_bytes += bytes;
       active_triangles += triangles;
@@ -162,9 +146,7 @@ impl AssetRenderer {
         cached.last_used = self.frame;
       }
     }
-    self
-      .vertex_buffer
-      .write(device, queue, bytemuck::cast_slice(&self.instances))?;
+    self.vertex_buffer.write(device, queue, bytemuck::cast_slice(&self.instances))?;
     if !uploads.is_empty() {
       self.upload_pending(device, queue, uploads, &active, &mut frame);
     }
@@ -175,11 +157,7 @@ impl AssetRenderer {
     if frame.batches.is_empty() || (selection && !frame.has_selection()) {
       return;
     }
-    pass.set_pipeline(if selection {
-      &self.resources.selection
-    } else {
-      &self.resources.lit
-    });
+    pass.set_pipeline(if selection { &self.resources.selection } else { &self.resources.lit });
     pass.set_vertex_buffer(1, self.vertex_buffer.buffer.slice(..));
     for batch in &frame.batches {
       let range = if selection { &batch.selected } else { &batch.all };
@@ -191,28 +169,16 @@ impl AssetRenderer {
     }
   }
 
-  fn append_group(&mut self, key: u64, assets: &[&RenderAsset]) -> AssetBatch {
+  fn append_group(&mut self, key: u64, assets: &[&RenderAsset], include_selection: bool) -> AssetBatch {
     let first = self.instances.len() as u32;
-    self.instances.extend(
-      assets
-        .iter()
-        .copied()
-        .filter(|asset| asset.selected)
-        .map(AssetInstance::new),
-    );
+    self
+      .instances
+      .extend(assets.iter().copied().filter(|asset| include_selection && asset.selected).map(AssetInstance::new));
     let selection_end = self.instances.len() as u32;
-    self.instances.extend(
-      assets
-        .iter()
-        .copied()
-        .filter(|asset| !asset.selected)
-        .map(AssetInstance::new),
-    );
-    AssetBatch {
-      key,
-      all: first..self.instances.len() as u32,
-      selected: first..selection_end,
-    }
+    self
+      .instances
+      .extend(assets.iter().copied().filter(|asset| !include_selection || !asset.selected).map(AssetInstance::new));
+    AssetBatch { key, all: first..self.instances.len() as u32, selected: first..selection_end }
   }
 
   fn upload_pending(
@@ -223,9 +189,8 @@ impl AssetRenderer {
     active: &HashSet<u64>,
     frame: &mut AssetFrame,
   ) {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-      label: Some("Stage glTF uploads"),
-    });
+    let mut encoder =
+      device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Stage glTF uploads") });
     for asset in assets {
       let bytes = asset.plan.bytes;
       let Some(evictions) = self.make_room(bytes, active) else {
@@ -233,17 +198,8 @@ impl AssetRenderer {
         continue;
       };
       let start = Instant::now();
-      let gpu = self
-        .resources
-        .upload(device, queue, &mut encoder, asset.source, &asset.plan);
-      self.cache.insert(
-        asset.key,
-        CachedAsset {
-          gpu,
-          bytes,
-          last_used: self.frame,
-        },
-      );
+      let gpu = self.resources.upload(device, queue, &mut encoder, asset.source, &asset.plan);
+      self.cache.insert(asset.key, CachedAsset { gpu, bytes, last_used: self.frame });
       self.resident_bytes += bytes;
       log::info!(
         "Stage GPU asset {} staged {} triangles and {:.2} MiB in {:.1} ms. Cache {:.2} MiB across {} assets ({} evicted).",
@@ -306,7 +262,7 @@ impl AssetInstance {
   }
 }
 
-fn group_assets(assets: &[RenderAsset]) -> Vec<Vec<&RenderAsset>> {
+fn group_assets(assets: &[RenderAsset], include_selection: bool) -> Vec<Vec<&RenderAsset>> {
   let mut groups = Vec::<Vec<_>>::new();
   let mut groups_by_key = HashMap::new();
   for asset in assets {
@@ -320,7 +276,9 @@ fn group_assets(assets: &[RenderAsset]) -> Vec<Vec<&RenderAsset>> {
     }
   }
   // Keep the selected model visible under pressure, then prefer scene order.
-  groups.sort_by_key(|group| !group.iter().any(|asset| asset.selected));
+  if include_selection {
+    groups.sort_by_key(|group| !group.iter().any(|asset| asset.selected));
+  }
   groups
 }
 

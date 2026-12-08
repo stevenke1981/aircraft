@@ -2,6 +2,7 @@
 //! boundary as sRGB RGBA, with lighting and blending in linear color on the GPU.
 
 mod assets;
+mod capture;
 mod mesh;
 mod resources;
 
@@ -16,7 +17,9 @@ use bytemuck::{Pod, Zeroable};
 
 use assets::{AssetFrame, AssetRenderer};
 use mesh::{Mesh, MeshInstance, SHAPES};
-use resources::{Pipelines, Targets};
+use resources::{OutputTargets, Pipelines, Targets};
+
+pub(super) use capture::{CapturePixels, CaptureRenderError};
 
 const READBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_UPLOAD_BYTES: u64 = 2048;
@@ -94,6 +97,7 @@ pub struct AssetRenderIssue {
 pub struct Renderer {
   device: wgpu::Device,
   queue: wgpu::Queue,
+  adapter_info: wgpu::AdapterInfo,
   problem: Arc<Mutex<Option<String>>>,
   samples: u32,
   pipelines: Pipelines,
@@ -124,6 +128,11 @@ struct DrawRange {
   selected: Range<u32>,
 }
 
+struct SceneFrame {
+  objects: [DrawRange; SHAPES.len()],
+  assets: AssetFrame,
+}
+
 struct VertexUpload {
   buffer: wgpu::Buffer,
   capacity: u64,
@@ -146,8 +155,9 @@ impl Renderer {
     .map_err(|error| format!("Stage could not find a graphics adapter. {error}"))?;
     let adapter_limits = adapter.limits();
     let max_non_sampler_bindings = adapter_limits.max_non_sampler_bindings;
-    let mut limits =
-      wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits.clone()).using_alignment(adapter_limits);
+    let mut limits = wgpu::Limits::downlevel_webgl2_defaults()
+      .using_resolution(adapter_limits.clone())
+      .using_alignment(adapter_limits);
     limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(max_non_sampler_bindings);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
       label: Some("ArtCraft Stage offscreen device"),
@@ -191,6 +201,7 @@ impl Renderer {
     let renderer = Self {
       device,
       queue,
+      adapter_info: adapter.get_info(),
       problem,
       samples,
       pipelines,
@@ -205,7 +216,7 @@ impl Renderer {
       maybe_asset_renderer: None,
     };
     renderer.check_gpu()?;
-    let info = adapter.get_info();
+    let info = &renderer.adapter_info;
     log::info!("Stage viewport uses {} ({:?}, {:?}, {}× MSAA)", info.name, info.backend, info.device_type, samples);
     Ok(renderer)
   }
@@ -213,24 +224,12 @@ impl Renderer {
   /// Render and wait for pixel readback on the Stage worker thread.
   pub fn render(&mut self, input: &RenderInput) -> Result<Pixels, String> {
     let start = Instant::now();
-    self.check_gpu()?;
-    if !input.view_projection.iter().flatten().chain(&input.eye).all(|component| component.is_finite()) {
-      return Err("The Stage viewport camera exceeds the graphics precision range.".into());
-    }
-    let ranges = self.prepare_objects(&input.objects)?;
+    let scene = self.prepare_scene(input, true)?;
     let overlay_count = self.prepare_overlay(&input.overlays)?;
-    if !input.assets.is_empty() && self.maybe_asset_renderer.is_none() {
-      self.maybe_asset_renderer =
-        Some(AssetRenderer::new(&self.device, &self.queue, &self.pipelines.scene_layout, self.samples)?);
-    }
-    let asset_frame = match &mut self.maybe_asset_renderer {
-      Some(renderer) => renderer.prepare(&self.device, &self.queue, &input.assets)?,
-      None => AssetFrame::default(),
-    };
     if self
       .maybe_targets
       .as_ref()
-      .is_none_or(|targets| targets.size.width != input.width || targets.size.height != input.height)
+      .is_none_or(|targets| targets.output.size.width != input.width || targets.output.size.height != input.height)
     {
       self.maybe_targets =
         Some(Targets::new(&self.device, &self.pipelines.selection_layout, input.width, input.height, self.samples)?);
@@ -238,7 +237,39 @@ impl Renderer {
     let Some(targets) = &self.maybe_targets else {
       return Err("Stage could not allocate its viewport targets.".into());
     };
+    self.check_gpu()?;
+    let command_buffer = self.encode_viewport(targets, input.palette.background, &scene, overlay_count);
+    self.check_gpu()?;
+    let readback_start = Instant::now();
+    let submission = self.queue.submit([command_buffer]);
+    let bytes = read_pixels(&self.device, &targets.output, submission);
+    self.check_gpu()?;
+    let bytes = bytes?;
+    Ok(Pixels {
+      width: input.width,
+      height: input.height,
+      bytes,
+      readback: readback_start.elapsed(),
+      elapsed: start.elapsed(),
+      asset_issues: scene.assets.issues,
+      asset_issue_count: scene.assets.issue_count,
+    })
+  }
 
+  fn prepare_scene(&mut self, input: &RenderInput, include_selection: bool) -> Result<SceneFrame, String> {
+    self.check_gpu()?;
+    if !input.view_projection.iter().flatten().chain(&input.eye).all(|component| component.is_finite()) {
+      return Err("The Stage camera exceeds the graphics precision range.".into());
+    }
+    let objects = self.prepare_objects(&input.objects, include_selection)?;
+    if !input.assets.is_empty() && self.maybe_asset_renderer.is_none() {
+      self.maybe_asset_renderer =
+        Some(AssetRenderer::new(&self.device, &self.queue, &self.pipelines.scene_layout, self.samples)?);
+    }
+    let assets = match &mut self.maybe_asset_renderer {
+      Some(renderer) => renderer.prepare(&self.device, &self.queue, &input.assets, include_selection)?,
+      None => AssetFrame::default(),
+    };
     let [eye_x, eye_y, eye_z] = input.eye;
     let uniform = SceneUniform {
       view_projection: input.view_projection,
@@ -249,33 +280,28 @@ impl Renderer {
     };
     self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     self.check_gpu()?;
-    let command_buffer = self.encode(targets, input.palette.background, &ranges, &asset_frame, overlay_count);
-    self.check_gpu()?;
-    let readback_start = Instant::now();
-    let submission = self.queue.submit([command_buffer]);
-    let bytes = read_pixels(&self.device, targets, submission);
-    self.check_gpu()?;
-    let bytes = bytes?;
-    Ok(Pixels {
-      width: input.width,
-      height: input.height,
-      bytes,
-      readback: readback_start.elapsed(),
-      elapsed: start.elapsed(),
-      asset_issues: asset_frame.issues,
-      asset_issue_count: asset_frame.issue_count,
-    })
+    Ok(SceneFrame { objects, assets })
   }
 
-  fn prepare_objects(&mut self, objects: &[RenderObject]) -> Result<[DrawRange; SHAPES.len()], String> {
+  fn prepare_objects(
+    &mut self,
+    objects: &[RenderObject],
+    include_selection: bool,
+  ) -> Result<[DrawRange; SHAPES.len()], String> {
     u32::try_from(objects.len()).map_err(|_| "Too many Stage objects to render.")?;
     self.instances.clear();
-    self.instances.try_reserve(objects.len()).map_err(|_| "Stage could not allocate its object buffer.")?;
+    self
+      .instances
+      .try_reserve(objects.len())
+      .map_err(|_| "Stage could not allocate its object buffer.")?;
     let mut ranges: [DrawRange; SHAPES.len()] = std::array::from_fn(|_| DrawRange::default());
     for (shape, range) in SHAPES.into_iter().zip(&mut ranges) {
       let start = self.instances.len() as u32;
       for selected in [true, false] {
-        for object in objects.iter().filter(|object| object.shape == shape && object.selected == selected) {
+        for object in objects
+          .iter()
+          .filter(|object| object.shape == shape && (object.selected && include_selection) == selected)
+        {
           if !object.matrix.iter().flatten().all(|component| component.is_finite()) {
             return Err("A Stage object transform exceeds the graphics precision range.".into());
           }
@@ -297,70 +323,57 @@ impl Renderer {
       return Err("The Stage gizmo overlay has invalid vertices.".into());
     }
     self.overlay_vertices.clear();
-    self.overlay_vertices.try_reserve(vertices.len()).map_err(|_| "Stage could not allocate its gizmo buffer.")?;
     self
       .overlay_vertices
-      .extend(vertices.iter().map(|vertex| OverlayVertex { position: vertex.position, color: linear_color(vertex.color) }));
+      .try_reserve(vertices.len())
+      .map_err(|_| "Stage could not allocate its gizmo buffer.")?;
+    self.overlay_vertices.extend(
+      vertices
+        .iter()
+        .map(|vertex| OverlayVertex { position: vertex.position, color: linear_color(vertex.color) }),
+    );
     self.overlay_buffer.write(&self.device, &self.queue, bytemuck::cast_slice(&self.overlay_vertices))?;
     Ok(count)
   }
 
-  fn encode(
+  fn encode_viewport(
     &self,
     targets: &Targets,
     background: [f32; 4],
-    ranges: &[DrawRange; SHAPES.len()],
-    assets: &AssetFrame,
+    scene: &SceneFrame,
     overlay_count: u32,
   ) -> wgpu::CommandBuffer {
-    let [r, g, b, a] = linear_color(background).map(f64::from);
-    let clear = wgpu::Color { r, g, b, a };
-    let mut encoder =
-      self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Stage viewport frame") });
-    {
-      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("Stage lit meshes"),
-        color_attachments: &[Some(targets.mesh_attachment(clear))],
-        depth_stencil_attachment: Some(depth_attachment(&targets.depth, wgpu::LoadOp::Clear(1.0))),
-        ..Default::default()
-      });
-      pass.set_pipeline(&self.pipelines.meshes);
-      pass.set_bind_group(0, &self.scene_group, &[]);
-      pass.set_vertex_buffer(1, self.instance_buffer.buffer.slice(..));
-      for (mesh, range) in self.meshes.iter().zip(ranges) {
-        mesh.draw(&mut pass, range.all.clone());
-      }
-      if let Some(renderer) = &self.maybe_asset_renderer {
-        renderer.draw(&mut pass, assets, false);
-      }
-    }
+    let mut encoder = self
+      .device
+      .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Stage viewport frame") });
+    self.draw_scene(&mut encoder, targets.mesh_attachment(clear_color(background)), &targets.output.depth, scene);
     {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Stage depth-tested grid"),
         color_attachments: &[Some(targets.grid_attachment())],
-        depth_stencil_attachment: Some(depth_attachment(&targets.depth, wgpu::LoadOp::Load)),
+        depth_stencil_attachment: Some(depth_attachment(&targets.output.depth, wgpu::LoadOp::Load)),
         ..Default::default()
       });
       pass.set_pipeline(&self.pipelines.grid);
       pass.set_bind_group(0, &self.scene_group, &[]);
       pass.draw(0..6, 0..1);
     }
-    let has_selection = ranges.iter().any(|range| !range.selected.is_empty()) || assets.has_selection();
+    let has_selection = scene.objects.iter().any(|range| !range.selected.is_empty()) || scene.assets.has_selection();
     if has_selection {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Stage visible selection mask"),
         color_attachments: &[Some(targets.selection_attachment())],
-        depth_stencil_attachment: Some(depth_attachment(&targets.depth, wgpu::LoadOp::Load)),
+        depth_stencil_attachment: Some(depth_attachment(&targets.output.depth, wgpu::LoadOp::Load)),
         ..Default::default()
       });
       pass.set_pipeline(&self.pipelines.selection);
       pass.set_bind_group(0, &self.scene_group, &[]);
       pass.set_vertex_buffer(1, self.instance_buffer.buffer.slice(..));
-      for (mesh, range) in self.meshes.iter().zip(ranges) {
+      for (mesh, range) in self.meshes.iter().zip(&scene.objects) {
         mesh.draw(&mut pass, range.selected.clone());
       }
       if let Some(renderer) = &self.maybe_asset_renderer {
-        renderer.draw(&mut pass, assets, true);
+        renderer.draw(&mut pass, &scene.assets, true);
       }
       drop(pass);
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -383,19 +396,32 @@ impl Renderer {
       pass.set_vertex_buffer(0, self.overlay_buffer.buffer.slice(..));
       pass.draw(0..overlay_count, 0..1);
     }
-    encoder.copy_texture_to_buffer(
-      targets.color.as_image_copy(),
-      wgpu::TexelCopyBufferInfo {
-        buffer: &targets.readback,
-        layout: wgpu::TexelCopyBufferLayout {
-          offset: 0,
-          bytes_per_row: Some(targets.padded_row_bytes),
-          rows_per_image: Some(targets.size.height),
-        },
-      },
-      targets.size,
-    );
+    targets.output.copy_to_readback(&mut encoder);
     encoder.finish()
+  }
+
+  fn draw_scene(
+    &self,
+    encoder: &mut wgpu::CommandEncoder,
+    attachment: wgpu::RenderPassColorAttachment<'_>,
+    depth: &wgpu::TextureView,
+    scene: &SceneFrame,
+  ) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+      label: Some("Stage lit meshes"),
+      color_attachments: &[Some(attachment)],
+      depth_stencil_attachment: Some(depth_attachment(depth, wgpu::LoadOp::Clear(1.0))),
+      ..Default::default()
+    });
+    pass.set_pipeline(&self.pipelines.meshes);
+    pass.set_bind_group(0, &self.scene_group, &[]);
+    pass.set_vertex_buffer(1, self.instance_buffer.buffer.slice(..));
+    for (mesh, range) in self.meshes.iter().zip(&scene.objects) {
+      mesh.draw(&mut pass, range.all.clone());
+    }
+    if let Some(renderer) = &self.maybe_asset_renderer {
+      renderer.draw(&mut pass, &scene.assets, false);
+    }
   }
 
   fn check_gpu(&self) -> Result<(), String> {
@@ -436,7 +462,11 @@ impl VertexUpload {
   }
 }
 
-fn read_pixels(device: &wgpu::Device, targets: &Targets, submission: wgpu::SubmissionIndex) -> Result<Vec<u8>, String> {
+fn read_pixels(
+  device: &wgpu::Device,
+  targets: &OutputTargets,
+  submission: wgpu::SubmissionIndex,
+) -> Result<Vec<u8>, String> {
   let (send, receive) = mpsc::sync_channel(1);
   let slice = targets.readback.slice(..);
   slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -445,7 +475,11 @@ fn read_pixels(device: &wgpu::Device, targets: &Targets, submission: wgpu::Submi
   let mapped = device
     .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(READBACK_TIMEOUT) })
     .map_err(|error| format!("Stage pixel readback did not finish. {error}"))
-    .and_then(|_| receive.try_recv().map_err(|error| format!("Stage pixel readback did not complete its mapping. {error}")))
+    .and_then(|_| {
+      receive
+        .try_recv()
+        .map_err(|error| format!("Stage pixel readback did not complete its mapping. {error}"))
+    })
     .and_then(|result| result.map_err(|error| format!("Stage could not map the rendered pixels. {error}")));
   let bytes = mapped.and_then(|()| {
     let rows = slice.get_mapped_range();
@@ -453,7 +487,7 @@ fn read_pixels(device: &wgpu::Device, targets: &Targets, submission: wgpu::Submi
     let mut bytes = Vec::new();
     bytes
       .try_reserve_exact(row_bytes * targets.size.height as usize)
-      .map_err(|_| "Stage could not allocate the viewport pixels.")?;
+      .map_err(|_| "Stage could not allocate the rendered pixels.")?;
     for row in rows.chunks_exact(targets.padded_row_bytes as usize) {
       bytes.extend_from_slice(&row[..row_bytes]);
     }
@@ -461,6 +495,11 @@ fn read_pixels(device: &wgpu::Device, targets: &Targets, submission: wgpu::Submi
   });
   targets.readback.unmap();
   bytes
+}
+
+fn clear_color(background: [f32; 4]) -> wgpu::Color {
+  let [r, g, b, a] = linear_color(background).map(f64::from);
+  wgpu::Color { r, g, b, a }
 }
 
 fn depth_attachment(view: &wgpu::TextureView, load: wgpu::LoadOp<f32>) -> wgpu::RenderPassDepthStencilAttachment<'_> {
