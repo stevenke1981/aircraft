@@ -8,4 +8,4 @@ Generate the project in the ignored QA directory from the repository root.
 cargo run --locked -p artcraft_stage --example phase7_fixture -- artcraft-acme/target/phase7-qa/fixtures
 ```
 
-The opening orbit view should show a cyan box near the center and an amber sphere to its left. The document's **Center shot** camera faces local −Z from directly in front of the box. Its 63 mm focal length and 731 × 447 output frame place the cyan box near the center of the still and the amber sphere outside the shot. The odd width exercises readback row alignment. Use the orbit view to verify that both objects remain in the scene, then compare the render-camera preview and exported still.
+The opening orbit view shows a cyan box, an amber sphere to its left, and the render camera frustum. The document's **Center shot** camera faces local −Z from directly in front of the box. Its 36 mm focal length and 731 × 447 output frame place the cyan box near the center of the still and the amber sphere outside the shot. The odd width exercises readback row alignment. Compare the render-camera preview and exported still to check their framing.

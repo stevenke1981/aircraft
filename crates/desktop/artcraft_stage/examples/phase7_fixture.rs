@@ -32,8 +32,8 @@ fn main() -> Result<(), Box<dyn Error>> {
   let shot = StageCamera {
     id: "center-shot".into(),
     name: "Center shot".into(),
-    transform: Transform { position: [0.0, 0.87, 6.0], ..Transform::default() },
-    maybe_focal_length_mm: Some(63.0),
+    transform: Transform { position: [0.0, 0.87, 3.7], ..Transform::default() },
+    maybe_focal_length_mm: Some(36.0),
     maybe_look_at: None,
     maybe_output: Some(CameraOutput::new(731, 447)?),
   };

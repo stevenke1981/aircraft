@@ -39,6 +39,10 @@ Choose **Import GLB** to add a local model at the scene origin, or drop a GLB on
 
 Use **Save project** and **Open project** for local `.stage.json` files (Ctrl+S and Ctrl+O, or Command on macOS). Projects store node IDs, transforms, materials, and file references. Keep the referenced GLBs at those paths when reopening a project. ArtCraft Library model downloads are unavailable in this build.
 
+**Render camera** opens its Inspector. Use **Add render camera** in older projects without one. Edit position in metres, rotation in degrees, focal length in millimetres, and output width and height in pixels. The document stores these values and the output aspect follows the pixel ratio. **View through camera** fits that frame inside the viewport and preserves your orbit view.
+
+**Save PNG** writes the committed scene from the render camera using the chosen dimensions. The PNG contains scene lighting and materials. Editing guides appear in the viewport. Each output edge may be up to 4096 pixels and the total may be up to 9,437,184 pixels, including 4096 × 2304. **Cancel capture** stops an in-progress save before the file is committed. **Retry capture** opens the save dialog using the current scene. Local PNG saving is available without signing in. Library PNG upload is currently unavailable.
+
 ## PNG diagnostics
 
 ```powershell
@@ -57,6 +61,8 @@ In windowed mode, `ARTCRAFT_SCREENSHOT` saves the scene at the window's actual s
 `ARTCRAFT_PAGE` accepts `home`, `create-image`, `create-video`, `create-audio`, and `library`. The short aliases are `image`, `video`, and `audio`. Tool previews use `tools`, `draw`, `edit-image`, `stage`, `video-editor`, `frame-extractor`, `remove-background`, `background-change`, `image-angles`, `create-object`, `create-world`, `image-watermark-remover`, and `video-watermark-remover`.
 
 For Stage diagnostics, set `ARTCRAFT_STAGE_PROJECT` to a local project path. Generate the original Stage sample projects from the workspace root with `cargo run -p artcraft_stage --example phase6_fixture -- artcraft-acme/target/phase6-qa/fixtures`. In Stage mock mode, set `ARTCRAFT_STAGE_WINDOW=1` and omit the screenshot paths to exercise a native window at `ARTCRAFT_SCREENSHOT_SIZE` and `ARTCRAFT_SCREENSHOT_SCALE`. Set `RUST_LOG=artcraft_acme=debug` for presentation intervals and Stage worker timings.
+
+Set `ARTCRAFT_STAGE_CAMERA_VIEW=1` in Stage mock mode to start with the render camera preview and its Inspector open. The [camera fixture](../crates/desktop/artcraft_stage/examples/PHASE7_FIXTURE.md) shows different compositions in orbit and render camera views.
 
 ## Code
 

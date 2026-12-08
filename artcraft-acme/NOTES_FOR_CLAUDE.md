@@ -178,3 +178,58 @@ Core 應以已登入的媒體查詢確認 token 對應 GLB mesh 或舊版 dimens
 其他驗證限制為實際螢幕閱讀器朗讀與非 Windows 原生拖放 `NOT_RUN`。無法取得畫面座標的平台可用檔案選擇器。拖放以幾何三角形為準，遮罩透明處或單面背面仍可能被幾何射線命中。本階段支援靜態 GLB 2.0 三角網格及所列貼圖，動畫、骨架、外部資源、glTF extensions 與需要 alpha blending 的材質會回報不支援。
 
 本機實作提交為 `b3bdc2e`、`f508474`、`9aef06d`、`d27088a`、`f12d0ef`。測試視窗已關閉，驗收檔案位於忽略的 `artcraft-acme/target/phase6-qa/`。
+
+## Phase 7 · 3D Stage 里程碑 4
+
+- `PASS` 文件中的 render camera 儲存位置、XYZ 旋轉、焦長和輸出像素。以固定 24 mm 垂直感光面計算 `fov_y = 2 × atan(24 / (2 × focal_mm))`，輸出寬高比決定水平視角，相機沿本地 −Z 取景。Orbit 視窗顯示視錐，**View through camera** 顯示置中的取景框，切回可延續原本的 orbit 視角。相機設定使用既有場景復原機制，新增並指定相機合為一筆指令。測試涵蓋舊版專案、復原及存檔重開。Windows 原生重開驗證 36 mm、4096×2304 及相機姿勢保留。[光學與相容性](../crates/desktop/artcraft_stage/README.md) · [原生操作](target/phase7-qa/native-ui.json) · [另存專案](target/phase7-qa/native-camera-roundtrip.stage.json)
+- `PASS` **Save PNG** 從已提交的文件狀態取得幾何、相機和不可變的資產快照。獨立 worker 渲染與讀回，背景串流編碼後以同目錄暫存檔原子寫入。測試核對擷取前後的文件、選取、viewport 相機與 undo/redo，並確認後續編輯不會改動已排入工作的快照內容。視窗模式的診斷 PNG 也移到獨立背景執行緒。未登入即可在本機選擇目的地。[擷取測試](src/stage/tests.rs) · [原生診斷](target/phase7-qa/window-camera-preview.png)
+- `PASS` 每邊 1–4096 像素，總數上限 9,437,184 像素。截圖工作同時只執行一筆。無效尺寸會在 GPU 配置前回報。錯誤測試涵蓋注入的裝置遺失與讀回映射失敗、實際的原子替換失敗，以及取消後保留原檔並清理暫存檔。Windows 原生測試也確認 Esc 關閉儲存對話框，或工作開始後以鍵盤取消，均會聚焦 **Retry capture**。重試使用當前的已提交場景和重新選定的目的地。[處理與回歸測試](src/stage/capture_worker.rs) · [原生重試紀錄](target/phase7-qa/native-ui.json)
+- `PASS` 實際輸出 731×447、1440×900、4096×2304。731×447 的輸出和取景預覽中，青色物件邊界的最大正規化差異低於 0.10%。較寬的 4096×2304 輸出左緣可見額外球面，裁回相同視角時物件位置吻合。像素檢查確認留白無格線。另以 RTX 3060 渲染含貼圖 GLB 的場景，259×197、641×427 和 256×144 三種尺寸在強制輸入各種編輯輔助與選取時，擷取像素仍逐位元組相同。[場景再生](../crates/desktop/artcraft_stage/examples/PHASE7_FIXTURE.md) · [像素斷言](target/phase7-qa/pixel-assertions.json) · [GPU 測試](target/phase7-qa/capture-gpu/vulkan/capture.log) · [731×447](target/phase7-qa/shot-731x447.png) · [1440×900](target/phase7-qa/shot-1440x900.png) · [4096×2304](target/phase7-qa/shot-4096x2304.png)
+- `PASS` 以實際畫面檢查兩種相機與 960×640@150%。首輪發現一般狀態按鈕文字截斷、視錐尖端落在畫面外，以及 AccessKit 沿用 orbit 說明。調整按鈕寬度、驗收相機位置和模式說明後重新驗證。獨立視覺審查 **94/100**，構圖 5、文字 5、色彩 5、間距 4、互動 4、風格與用途 5。最小窗的長專案名稱會縮略。AccessKit 提供相機 Inspector 群組、九個可聚焦與設定的欄位、相機模式狀態和擷取狀態。無重大缺陷。[初次 Orbit](target/phase7-qa/orbit-initial.png) · [最終 Orbit](target/phase7-qa/orbit-1440x900.png) · [預覽](target/phase7-qa/camera-1440x900.png) · [最小窗](target/phase7-qa/camera-960x640-dpi150.png) · [最終 AccessKit](target/phase7-qa/camera-960x640-dpi150.json)
+- `PASS` Windows x64、Rust 1.99。四套件通過 `cargo build --locked --offline`、`cargo test --locked --offline` 和 `cargo clippy --locked --offline --all-targets --no-deps`。Stage 43 項、Acme 46 項、Core 50 項、Native 28 項通過，Native 有 1 項既有忽略。Stage 與 Acme 無 Clippy 警告，Core、Native 和上游依賴仍有既有警告。此階段沿用既有依賴。[建置](target/phase7-qa/build.log) · [四套件測試](target/phase7-qa/tests.log) · [四套件 Clippy](target/phase7-qa/clippy.log) · [Acme 最終測試](target/phase7-qa/acme-final-tests.log) · [Acme 最終 Clippy](target/phase7-qa/acme-final-clippy.log)
+
+### RTX 3060 擷取量測
+
+Windows dev build，RTX 3060 12 GB，驅動 610.88，Vulkan 4× MSAA。原生 1440×900 實體視窗使用 100% 渲染縮放，OS 設為 150%。GPU 讀回從專用的 copy submission 起算，包含複製、映射及移除列填充。PNG 計時涵蓋串流編碼與寫入暫存檔的編碼流程。原生樣本為雙圖元的相機場景。離屏樣本為含貼圖 GLB 與兩個圖元的場景，每尺寸三筆並列中位數。[原生量測](target/phase7-qa/native-capture.log) · [RTX 離屏量測](target/phase7-qa/capture-gpu/vulkan/capture.log)
+
+| 輸出尺寸  | 原生讀回 (ms) | 原生 PNG (ms) | 離屏讀回中位數 (ms) | 離屏 PNG 中位數 (ms) | 目標估算 (MiB) |
+| --------- | ------------: | ------------: | ------------------: | -------------------: | -------------: |
+| 1440×900  |          2.01 |        142.66 |                2.87 |               143.88 |          49.55 |
+| 4096×2304 |          9.56 |      1,013.29 |               12.76 |             1,031.39 |         360.00 |
+
+4× MSAA 下，合法尺寸中估算的色彩、深度與 staging 配置上界約 361 MiB。驅動額外配置、viewport 及資產快取另計。比較相同離屏場景的 debug 編碼，固定無損 Sub filter 將最大尺寸的中位數由約 3,140 ms 降為 1,031 ms，樣本檔案由約 443 kB 增至 480 kB。原生最大尺寸擷取中，點擊 Snap 後按鈕立即變為 Snap off，當下仍可使用 Cancel capture。[互動時序](target/phase7-qa/native-ui.json)
+
+### Core Library PNG 上傳契約
+
+`NOT_RUN` 正式 Library PNG 上傳與里程碑 3 的 Library GLB 下載。現有 `Backend::upload_png` 固定使用 `is_intermediate_system_file: true` 並回傳 reference 事件。`Backend::load_library` 省略 `include_user_uploads` 且排除 `origin_category == "upload"`。Acme 以 `LibraryPngUpload` 和原創測試資料驗證上傳邊界，實際介面顯示 **Library upload unavailable**。[Acme 來源契約](src/stage/capture.rs) · [Core 既有介面](../crates/desktop/artcraft_core/src/backend/mod.rs)
+
+```rust
+// artcraft_core::backend::Backend
+pub fn upload_library_png(
+  &self,
+  request_id: u64,
+  png: Vec<u8>,
+  file_name: String,
+  title: String,
+  idempotency_key: String,
+);
+
+pub fn load_library_with_uploads(&self, key: String, username: String, classes: &'static str, page: u32);
+
+// artcraft_core::backend::Event
+LibraryPngUploaded {
+  request_id: u64,
+  result: Result<UploadedMedia, LibraryPngUploadError>,
+}
+
+pub enum LibraryPngUploadError {
+  NotSignedIn,
+  InvalidPng,
+  TooLarge { max_bytes: usize },
+  RequestFailed(String),
+}
+```
+
+Core 應使用已登入的非中繼 PNG 上傳，設定明確的私人可見性及位元組上限。與每份擷取綁定的 UUID 應跨重試保留。呼叫端應保留原始擷取內容或先驗證檔案摘要，再從本機路徑讀取。若已回傳媒體 token，預覽資料讀取失敗仍可由 Library 重新取得。Library 查詢應允許此使用者的上傳項目，同時保留既有產生結果的分頁行為。[Tauri 既有上傳路徑](../frontend/apps/artcraft/app/src/pages/PageScene/sceneOutputAdapter.ts)
+
+實體螢幕閱讀器朗讀、非 Windows 原生介面和實機 GPU 裝置遺失 `NOT_RUN`。舊 Web 相機若無原生尺寸，採 1440×900，Web 的原始比例資料仍留在來源中。驗收只涵蓋里程碑 4。實作提交為 `01d5225`、`79ae446`、`8f3aa6b`。測試視窗已關閉，驗收檔案在忽略的 `artcraft-acme/target/phase7-qa/`。
