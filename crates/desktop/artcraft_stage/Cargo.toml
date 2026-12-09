@@ -7,7 +7,7 @@ publish.workspace = true
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-glam = "0.32"
+glam = "0.34"
 gltf = { version = "=1.4.1", default-features = false, features = ["utils"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde.workspace = true
