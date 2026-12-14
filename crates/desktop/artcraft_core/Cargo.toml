@@ -26,7 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 log.workspace = true
 open = "5"
 reqwest = { workspace = true, features = ["multipart"] }
-rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+rodio = { version = "0.23", default-features = false, features = ["symphonia-all"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
